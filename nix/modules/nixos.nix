@@ -399,7 +399,11 @@ in
           "AF_NETLINK"
         ];
         RestrictNamespaces = true;
-        RestrictRealm = true;
+        # Deliberately no `RestrictRealm`: systemd 260 (NixOS 26.05) does not
+        # know that key and logs "Unknown key 'RestrictRealm' in section
+        # [Service], ignoring", so it would be a no-op that only adds noise.
+        # The settings above already restrict namespaces, syscalls and
+        # privileges.
         RestrictSUIDSGID = true;
         LockPersonality = true;
         CapabilityBoundingSet = "";
