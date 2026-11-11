@@ -1,0 +1,146 @@
+name: Nix
+
+# Builds and tests everything this repository packages with Nix.
+#
+# These are the expensive jobs — a full crane build of the workspace — so they
+# run on the self-hosted pool rather than on GitHub-hosted runners. The runners
+# do not have Nix preinstalled; cachix/install-nix-action puts it on the machine
+# and enables flakes.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Superseded main pushes share a group; PR and manual runs stay independent.
+concurrency:
+  group: nix-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe the runner
+    runs-on: [self-hosted, moli-ci]
+    outputs:
+      has-kvm: ${{ steps.kvm.outputs.has-kvm }}
+    steps:
+      - name: Does the runner expose a usable /dev/kvm?
+        id: kvm
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "has-kvm=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-kvm=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "kvm: $(ls -l /dev/kvm 2> /dev/null || echo missing)"
+
+  flake-check:
+    name: flake check (module eval + dev shell)
+    needs: probe
+    runs-on: [self-hosted, moli-ci]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            show-trace = true
+
+      # Cheap by design: evaluates the NixOS module (option wiring, assertions,
+      # the generated `moli serve` command line) and the dev shell without
+      # building Moli. The expensive Rust and VM checks are separate jobs.
+      - name: nix flake check
+        run: nix flake check
+
+  package:
+    name: package + app
+    needs: probe
+    runs-on: [self-hosted, moli-ci]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            show-trace = true
+
+      - name: Build the moli package
+        run: nix build --no-link --print-out-paths .#packages.x86_64-linux.default
+
+      # Proves the built binary is runnable and reports the version from
+      # moli/Cargo.toml, which also verifies the pinned toolchain produced it.
+      - name: moli --version
+        run: nix run .# -- --version
+
+      - name: dev shell
+        run: nix build --no-link .#devShells.x86_64-linux.default
+
+  rust-checks:
+    name: CI checks (fmt / clippy)
+    needs: probe
+    runs-on: [self-hosted, moli-ci]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            show-trace = true
+
+      # Same commands as .github/workflows/ci.yml, including the cargo profile.
+      - name: fmt
+        run: nix build --no-link .#ci.x86_64-linux.fmt
+
+      - name: clippy
+        run: nix build --no-link .#ci.x86_64-linux.clippy
+
+  nixos-module:
+    name: NixOS module (VM test)
+    # Boots a VM, so it needs a usable /dev/kvm on the runner. The self-hosted
+    # pool does not expose one, so this is skipped there; run it on a
+    # KVM-capable runner (a larger GitHub-hosted runner with nested
+    # virtualization, or `nix build .#ci.x86_64-linux.nixos-module` locally).
+    # Everything else in this workflow still gates the change.
+    needs: probe
+    if: needs.probe.outputs.has-kvm == 'true'
+    runs-on: [self-hosted, moli-ci]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            show-trace = true
+
+      # Exercises services.moli end to end: the unit starts, binds 127.0.0.1:9222,
+      # /var/lib/moli/profile is created, `moli --version` works, and a restart
+      # stays healthy with the persisted profile intact.
+      - name: VM test
+        run: nix build --no-link .#ci.x86_64-linux.nixos-module
