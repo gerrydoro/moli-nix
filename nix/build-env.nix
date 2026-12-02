@@ -23,7 +23,7 @@ let
   #   nix run nixpkgs#nix-prefetch-url -- \
   #     "https://static.rust-lang.org/dist/channel-rust-$(cat rust-toolchain).toml"
   fenixPkgs = fenix.packages.${pkgs.stdenv.hostPlatform.system};
-  manifestSha256 = "0x9ry1cmgnjv73c659rjp19l4s90119xbgl3c1v2prvk632pdsw7";
+  manifestSha256 = "0n4jxws7szfmyvl6fz18jxyjrdax8a3rxl5rmk2shr0gaxcyhl9h";
   toolchain = fenixPkgs.fromToolchainFile {
     file = ../rust-toolchain;
     sha256 = manifestSha256;
