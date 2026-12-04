@@ -51,6 +51,34 @@ pub(super) fn check_fixture(fixture: &'static str, expected_rows: serde_json::Va
 }
 
 #[test]
+fn realtime_child_image_dimensions_follow_its_rendered_content_box() {
+    run_page_vm_large_stack_async_test("realtime-child-image-size", || async move {
+        let loader = crate::network::ResourceRequestClient::new(&FetchConfig::default()).unwrap();
+        let (mut page, _, _) = page_vm_with_bound_task_sources_and_owner_wake(
+            &loader,
+            Url::parse("https://example.com/realtime-child-image-size").unwrap(),
+        );
+        page.layout_configuration.policy = LayoutPolicy::Realtime;
+        page.vm_mut().set_layout_policy(LayoutPolicy::Realtime);
+        let dimensions = page.vm_mut().eval(r#"
+            (() => {
+                const frame = document.body.appendChild(document.createElement('iframe'));
+                const doc = frame.contentDocument;
+                doc.head.innerHTML = '<style>img{width:24px;height:10px;padding:3px;border:2px solid}</style>';
+                doc.body.innerHTML = '<img width=6 height=4 alt=sample>';
+                const image = doc.images[0];
+                const before = [image.width, image.height, image.offsetHeight];
+                doc.styleSheets[0].ownerNode.firstChild.data = 'img{width:30px;height:20px}';
+                const after = [image.width, image.height];
+                image.remove();
+                return JSON.stringify([before, after, [image.width, image.height]]);
+            })()
+        "#).unwrap();
+        assert_eq!(dimensions, "[[24,10,20],[30,20],[6,4]]");
+    });
+}
+
+#[test]
 fn realtime_environment_notifies_child_viewport_and_media_without_capture() {
     check_fixture(
         include_str!("../../../../../tests/fixtures/realtime-viewport-notifications.js"),
@@ -331,8 +359,10 @@ fn realtime_environment_cache_reset_and_document_open_do_not_fabricate_resize() 
             page.vm_mut().eval("String(child.innerWidth)").unwrap(),
             "320"
         );
-        run_opportunity(&mut page, &loader).await.unwrap();
+        // Reading the Window viewport only needs the containing layout.
         assert_eq!(page.vm().layout_pass_observability_for_test().1, builds + 1);
+        run_opportunity(&mut page, &loader).await.unwrap();
+        assert_eq!(page.vm().layout_pass_observability_for_test().1, builds + 2);
         assert_eq!(page.vm_mut().eval("JSON.stringify(events)").unwrap(), "[]");
         assert!(
             page.next_rendering_opportunity_deadline_for_test()

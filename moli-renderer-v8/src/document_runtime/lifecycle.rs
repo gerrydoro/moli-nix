@@ -37,11 +37,13 @@ fn image_is_small_for_priority_boost(element: &crate::dom::native::Element) -> b
 // the document state accessors, current-script/parser visibility
 // bookkeeping, and pending resource-load delivery that feed DCL/load decisions.
 impl DocumentRuntime {
-    pub(crate) fn bind_stylesheet_interception_context(
+    pub(crate) fn bind_resource_interception_context(
         &mut self,
         context: Option<crate::network::interception_output::ResourceInterceptionContext>,
     ) {
-        self.stylesheet_lifecycle.interception_context = context;
+        if let Some(loader) = self.current_document_resource_loader() {
+            loader.bind_interception_context(context, None);
+        }
     }
 
     pub(crate) fn retire_v8_execution_state_for_context_teardown(&mut self) {
@@ -149,7 +151,6 @@ impl DocumentRuntime {
                 .map(|document| document.quirks_mode())
                 .unwrap_or(style::context::QuirksMode::NoQuirks),
         )
-        .with_interception(self.stylesheet_lifecycle.interception_context.clone(), None)
     }
 
     pub(super) fn stylesheet_fetcher_for_owner(
@@ -180,29 +181,18 @@ impl DocumentRuntime {
             .document_resource_loader_for_dispatch_scope(scope)
             .expect("stylesheet owner must retain its Document authority");
         let client_id = host.service_worker_client_id_for_subresource_owner(scope);
-        crate::stylesheet_blocking::RendererStylesheetFetcher::new(
-            loader.clone(),
-            Some(
-                crate::stylesheet_blocking::ServiceWorkerStylesheetFetchContext {
-                    browser_context_runtime: host.browser_context_runtime(),
-                    client_id,
-                },
-            ),
-        )
-        .with_quirks_mode(
-            host.dom_host()
-                .owner_document_handle(owner)
-                .and_then(|document| host.dom_host().node(document))
-                .and_then(Node::as_document)
-                .map(|document| document.quirks_mode())
-                .unwrap_or(style::context::QuirksMode::NoQuirks),
-        )
-        .with_interception(
-            self.stylesheet_lifecycle.interception_context.clone(),
-            host.subresource_request_environment(&loader, scope)
-                .and_then(|environment| environment.frame_id),
-        )
-        .with_request_initiator_type(request_initiator_type)
+        let service_worker =
+            loader.service_worker_context(host.browser_context_runtime(), client_id);
+        crate::stylesheet_blocking::RendererStylesheetFetcher::new(loader, Some(service_worker))
+            .with_quirks_mode(
+                host.dom_host()
+                    .owner_document_handle(owner)
+                    .and_then(|document| host.dom_host().node(document))
+                    .and_then(Node::as_document)
+                    .map(|document| document.quirks_mode())
+                    .unwrap_or(style::context::QuirksMode::NoQuirks),
+            )
+            .with_request_initiator_type(request_initiator_type)
     }
 
     pub(super) fn speculative_stylesheet_fetcher(
@@ -219,21 +209,19 @@ impl DocumentRuntime {
             request_resource_type,
             link_preload,
         )
-        .with_interception(self.stylesheet_lifecycle.interception_context.clone(), None)
     }
 
     fn stylesheet_service_worker_fetch_context(
         &self,
-    ) -> Option<crate::stylesheet_blocking::ServiceWorkerStylesheetFetchContext> {
-        self.stylesheet_lifecycle
+    ) -> Option<crate::network::ResourceServiceWorkerContext> {
+        let context = self
+            .stylesheet_lifecycle
             .service_worker_connected_link_context
-            .as_ref()
-            .map(
-                |context| crate::stylesheet_blocking::ServiceWorkerStylesheetFetchContext {
-                    browser_context_runtime: context.browser_context_runtime.clone(),
-                    client_id: context.client_id,
-                },
-            )
+            .as_ref()?;
+        Some(
+            self.current_document_resource_loader()?
+                .service_worker_context(context.browser_context_runtime.clone(), context.client_id),
+        )
     }
 
     #[cfg(feature = "devtools")]

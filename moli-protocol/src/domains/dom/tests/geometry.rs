@@ -1058,6 +1058,476 @@ async fn get_box_model_rejects_non_element_nodes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn listbox_options_have_layout_boxes() {
+    let mut ctx = TestContext::new();
+    load_bc(&mut ctx, "BID-A");
+    navigate_to_data_html_async(
+        &mut ctx,
+        1,
+        "<!doctype html><style>\
+         .listbox { height:80px; border:0; padding:0; overflow:hidden; scrollbar-width:none }\
+         </style><select class=listbox multiple style='width:200px'>\
+         <option>One</option><option>Two</option></select>\
+         <select><option>Collapsed</option></select>\
+         <select class=listbox size=3 style='width:120px;border:3px solid;padding:0 6px'>\
+         <optgroup label=Group><option></option></optgroup>\
+         <option hidden>Hidden</option></select>\
+         <select class=listbox multiple style='width:4px'><option>Narrow</option></select>\
+         <select class=listbox multiple style='width:2px'><option>Very narrow</option></select>",
+    )
+    .await;
+    ctx.capture_fixture_layout(None).await;
+
+    ctx.process_async(json!({
+        "id": 2,
+        "method": "Runtime.evaluate",
+        "params": {
+            "returnByValue": true,
+            "expression": r#"(() => {
+                const [first, second, collapsed, empty, hidden, ...narrow] = document.querySelectorAll('option');
+                const firstRect = first.getBoundingClientRect();
+                const secondRect = second.getBoundingClientRect();
+                const selectRect = first.parentElement.getBoundingClientRect();
+                const emptyRect = empty.getBoundingClientRect();
+                const groupedSelectRect = empty.closest('select').getBoundingClientRect();
+                const hasArea = rect => rect.width > 0 && rect.height > 0;
+                return {
+                    firstHasArea: hasArea(firstRect),
+                    secondHasArea: hasArea(secondRect),
+                    rowsAreOrdered: firstRect.top < secondRect.top,
+                    firstLeftInset: firstRect.left - selectRect.left,
+                    firstWidth: firstRect.width,
+                    firstOffsetWidth: first.offsetWidth,
+                    collapsedHasArea: hasArea(collapsed.getBoundingClientRect()),
+                    emptyHasArea: hasArea(emptyRect),
+                    emptyLeftInset: emptyRect.left - groupedSelectRect.left,
+                    emptyWidth: emptyRect.width,
+                    hiddenRectCount: hidden.getClientRects().length,
+                    narrowWidths: narrow.map(option => option.getBoundingClientRect().width),
+                    narrowRowsHaveArea: narrow.every(option => hasArea(option.getBoundingClientRect())),
+                };
+            })()"#,
+        }
+    }))
+    .await;
+    let response = take_response_by_id(&mut ctx, 2);
+    assert_eq!(
+        response["result"]["result"]["value"],
+        json!({
+            "firstHasArea": true,
+            "secondHasArea": true,
+            "rowsAreOrdered": true,
+            "firstLeftInset": 0,
+            "firstWidth": 200,
+            "firstOffsetWidth": 200,
+            "collapsedHasArea": false,
+            "emptyHasArea": true,
+            "emptyLeftInset": 9,
+            "emptyWidth": 102,
+            "hiddenRectCount": 0,
+            "narrowWidths": [4, 4],
+            "narrowRowsHaveArea": true,
+        }),
+        "option geometry returned by Runtime.evaluate: {response}",
+    );
+
+    let option_id = renderer_backend_node_id_for_live_expression(
+        &mut ctx,
+        3,
+        4,
+        "document.querySelector('option')",
+    )
+    .await;
+    ctx.process_async(json!({
+        "id": 5,
+        "method": "DOM.getContentQuads",
+        "params": { "backendNodeId": option_id }
+    }))
+    .await;
+    let quads = take_response_by_id(&mut ctx, 5);
+    assert_non_empty_geometry_quads(&quads["result"]["quads"]);
+    ctx.process_async(json!({
+        "id": 6,
+        "method": "DOM.getBoxModel",
+        "params": { "backendNodeId": option_id }
+    }))
+    .await;
+    let response = take_response_by_id(&mut ctx, 6);
+    let model = &response["result"]["model"];
+    assert_eq!(model["width"], 200, "option box model: {response}");
+    assert_eq!(quads["result"]["quads"][0], model["border"]);
+    assert_eq!(model["border"], model["padding"]);
+    assert_eq!(
+        model["content"][0].as_f64().unwrap() - model["border"][0].as_f64().unwrap(),
+        2.0
+    );
+    assert_eq!(
+        model["border"][2].as_f64().unwrap() - model["content"][2].as_f64().unwrap(),
+        2.0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listbox_options_use_their_own_box_model_inside_the_scrollport() {
+    for policy in [LayoutPolicy::Lazy, LayoutPolicy::Realtime] {
+        let mut ctx = TestContext::new_with_layout_policy(policy);
+        load_bc(&mut ctx, "BID-A");
+        navigate_to_data_html_async(
+            &mut ctx,
+            1,
+            r#"<!doctype html><style>
+            select { width:160px; height:60px; padding:0; border:0; font:16px/20px sans-serif }
+            option { box-sizing:border-box; height:20px }
+            [id=first] { height:30px; border:2px solid; padding-left:7px }
+            [id=group] { padding-left:6px; border-left:2px solid }
+            </style>
+            <select id="list" size="3">
+              <option id="first">First</option>
+              <optgroup hidden label="Hidden"><option id="hiddenOption">Hidden</option></optgroup>
+              <optgroup id="group" label="Group"><option id="grouped">Grouped</option></optgroup>
+              <option id="last">Last</option>
+            </select>"#,
+        )
+        .await;
+        if policy == LayoutPolicy::Lazy {
+            ctx.capture_fixture_layout(None).await;
+        }
+        let sample = ctx
+            .evaluate_fixture_expression(
+                r#"(() => {
+                    const rect = element => element.getBoundingClientRect();
+                    globalThis.firstTop = rect(first).top;
+                    const sample = {
+                        firstHeight: rect(first).height,
+                        lastHeight: rect(last).height,
+                        groupFollowsFirst: rect(group).top === rect(first).bottom,
+                        groupIncludesHeading: rect(grouped).top > rect(group).top,
+                        groupInset: rect(grouped).left - rect(group).left,
+                        scrollportWidth: list.clientWidth,
+                        rowFillsScrollport: rect(first).width === list.clientWidth,
+                        contentOverflows: list.scrollHeight > list.clientHeight,
+                        hiddenGroupHasNoRow: hiddenOption.getClientRects().length === 0,
+                    };
+                    list.scrollTop = list.scrollHeight;
+                    return sample;
+                })()"#,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sample["value"],
+            json!({
+                "firstHeight": 30,
+                "lastHeight": 20,
+                "groupFollowsFirst": true,
+                "groupIncludesHeading": true,
+                "groupInset": 8,
+                "scrollportWidth": 160,
+                "rowFillsScrollport": true,
+                "contentOverflows": true,
+                "hiddenGroupHasNoRow": true,
+            }),
+            "{policy:?}: {sample}",
+        );
+        if policy == LayoutPolicy::Lazy {
+            ctx.capture_fixture_layout(None).await;
+        }
+        let scrolled = ctx
+            .evaluate_fixture_expression(
+                r#"(() => {
+                    const offset = list.scrollTop;
+                    const target = last.getBoundingClientRect();
+                    return {
+                        hasOffset: offset > 0,
+                        rowTracksScroll: first.getBoundingClientRect().top === firstTop - offset,
+                        hitLastRow: document.elementFromPoint(target.left + 10, target.top + 10) === last,
+                    };
+                })()"#,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            scrolled["value"],
+            json!({ "hasOffset": true, "rowTracksScroll": true, "hitLastRow": true }),
+            "{policy:?}: {scrolled}",
+        );
+        for (changes, check) in [
+            (
+                "group.hidden = true",
+                "grouped.getClientRects().length === 0",
+            ),
+            ("list.size = 1", "first.getClientRects().length === 0"),
+            (
+                "list.size = 3",
+                "first.getBoundingClientRect().height === 30",
+            ),
+            (
+                "const wrapper = document.createElement('div'); const bold = document.createElement('b'); last.before(wrapper); wrapper.append(bold); bold.append(last)",
+                "last.getBoundingClientRect().height === 20 && last.parentElement.parentElement.getClientRects().length === 1",
+            ),
+            (
+                "last.parentElement.hidden = true",
+                "last.getClientRects().length === 0",
+            ),
+        ] {
+            ctx.evaluate_fixture_expression(changes, false)
+                .await
+                .unwrap();
+            if policy == LayoutPolicy::Lazy {
+                ctx.capture_fixture_layout(None).await;
+            }
+            let result = ctx.evaluate_fixture_expression(check, false).await.unwrap();
+            assert_eq!(result["value"], true, "{policy:?}: {changes}: {result}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listbox_options_keep_native_outer_sizing_in_flex_grid_and_vertical_flow() {
+    let mut ctx = TestContext::new();
+    load_bc(&mut ctx, "BID-A");
+    navigate_to_data_html_async(
+        &mut ctx,
+        1,
+        r#"<!doctype html><style>
+        select { margin:0; padding:0; border:0; scrollbar-width:none; font:16px/20px sans-serif }
+        .tall { height:30px; min-width:65px; box-sizing:border-box }
+        [id=vertical] { writing-mode:vertical-rl; inline-size:100px; block-size:44px }
+        [id=vertical] option { block-size:22px; box-sizing:border-box }
+        </style>
+        <div style="display:flex;align-items:start"><select size="2">
+          <option class="tall">A</option><option>B</option><option>C</option><option>D</option>
+        </select></div>
+        <div style="display:grid;justify-items:start"><select size="2">
+          <option class="tall">A</option><option>B</option><option>C</option><option>D</option>
+        </select></div>
+        <select id="vertical" size="2"><option>A</option><option>B</option><option>C</option></select>"#,
+    )
+    .await;
+    ctx.capture_fixture_layout(None).await;
+    let sample = ctx
+        .evaluate_fixture_expression(
+            r#"(() => {
+                const rect = element => element.getBoundingClientRect();
+                const controls = [...document.querySelectorAll('div > select')].map(select => ({
+                    width: rect(select).width,
+                    height: rect(select).height,
+                    tallRow: rect(select.options[0]).height,
+                    optionsOverflow: rect(select.options[3]).bottom > rect(select).bottom,
+                }));
+                const [a, b, c] = [...vertical.options].map(rect);
+                return {
+                    controls,
+                    verticalRow: [a.width, a.height],
+                    verticalOrder: a.right === rect(vertical).right && b.right === a.left && c.right === b.left,
+                };
+            })()"#,
+            false,
+        )
+        .await
+        .unwrap();
+    let expected_control =
+        json!({"width": 65, "height": 60, "tallRow": 30, "optionsOverflow": true});
+    assert_eq!(
+        sample["value"],
+        json!({ "controls": [expected_control, expected_control], "verticalRow": [22, 100], "verticalOrder": true }),
+        "{sample}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listbox_options_preserve_out_of_flow_geometry() {
+    let mut ctx = TestContext::new_with_layout_policy(LayoutPolicy::Realtime);
+    load_bc(&mut ctx, "BID-A");
+    navigate_to_data_html_async(
+        &mut ctx,
+        1,
+        r#"<!doctype html><style>
+        select { display:block; width:200px; height:100px; border:0; padding:0; scrollbar-width:none }
+        option.abs { position:absolute; left:10px; top:12px; box-sizing:border-box;
+                     width:40px; height:20px; min-height:0; padding:0 }
+        </style>
+        <select id="positioned" size="3" style="position:relative">
+          <option>Normal</option><option class="abs">Inside</option>
+        </select>
+        <div id="outside" style="position:relative">
+          <select size="3"><option>Normal</option><option class="abs">Outside</option></select>
+        </div>"#,
+    )
+    .await;
+    let sample = ctx
+        .evaluate_fixture_expression(
+            r#"['positioned', 'outside'].map(id => {
+                const container = document.getElementById(id);
+                const option = container.querySelector('.abs');
+                const cb = container.getBoundingClientRect();
+                const rect = option.getBoundingClientRect();
+                const hit = document.elementFromPoint(rect.left + 5, rect.top + 5) === option;
+                return [rect.left - cb.left, rect.top - cb.top, rect.width, rect.height, hit];
+            })"#,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sample["value"],
+        json!([[10, 12, 40, 20, true], [10, 12, 40, 20, true]]),
+        "{sample}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listbox_options_size_the_control_at_the_used_inline_size() {
+    let mut ctx = TestContext::new_with_layout_policy(LayoutPolicy::Realtime);
+    load_bc(&mut ctx, "BID-A");
+    navigate_to_data_html_async(
+        &mut ctx,
+        1,
+        r#"<!doctype html><style>
+        select { display:block; width:200px; padding:0; border:0; font:16px/20px sans-serif }
+        .padded option { height:20px; min-height:0; box-sizing:content-box; padding:10% 0 }
+        [id=wrapped] { max-width:110px; scrollbar-width:none }
+        [id=wrapped] optgroup { padding:0 20px }
+        [id=wrapped] option { white-space:normal }
+        </style>
+        <select id="padded" class="padded" size="2" style="scrollbar-width:none">
+          <option>A</option><option>B</option>
+        </select>
+        <select id="overflowing" class="padded" size="2">
+          <option>A</option><option>B</option><option>C</option>
+        </select>
+        <select id="wrapped" size="2">
+          <optgroup label="A"><option>one two three four five six seven eight</option></optgroup>
+        </select>"#,
+    )
+    .await;
+    let sample = ctx
+        .evaluate_fixture_expression(
+            r#"(() => {
+                const rect = node => node.getBoundingClientRect();
+                const padded = document.getElementById('padded');
+                const overflowing = document.getElementById('overflowing');
+                const wrapped = document.getElementById('wrapped');
+                const overflowingRow = rect(overflowing.options[0]);
+                const wrappedRow = rect(wrapped.options[0]);
+                const nestedRows = ['contents', 'inline-flex', 'table-cell'].map(display => {
+                    const select = document.createElement('select');
+                    select.size = 2;
+                    const wrapper = document.createElement('div');
+                    wrapper.style.display = display;
+                    const option = new Option('Tall');
+                    option.style.cssText = 'height:60px;min-height:0;padding:0';
+                    wrapper.append(option);
+                    select.append(wrapper);
+                    document.body.append(select);
+                    return [rect(select).height, rect(option).height];
+                });
+                return {
+                    paddedHeight: rect(padded).height,
+                    paddedRowHeight: rect(padded.options[0]).height,
+                    overflowingSize: [overflowing.clientWidth, rect(overflowing).height],
+                    overflowingRowSize: [overflowingRow.width, overflowingRow.height],
+                    overflowingScrollHeight: overflowing.scrollHeight,
+                    wrappedRowWidth: wrappedRow.width,
+                    wraps: wrappedRow.height > 21,
+                    wrappedFitsTwoRows: Math.abs(rect(wrapped).height - 2 * wrappedRow.height) < 0.04,
+                    nestedRows,
+                };
+            })()"#,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sample["value"],
+        json!({
+            "paddedHeight": 120,
+            "paddedRowHeight": 60,
+            "overflowingSize": [200, 120],
+            "overflowingRowSize": [200, 60],
+            "overflowingScrollHeight": 180,
+            "wrappedRowWidth": 70,
+            "wraps": true,
+            "wrappedFitsTwoRows": true,
+            "nestedRows": [[120, 60], [120, 60], [120, 60]],
+        }),
+        "{sample}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listbox_options_contribute_used_sizes_in_inline_and_table_layout() {
+    let mut ctx = TestContext::new_with_layout_policy(LayoutPolicy::Realtime);
+    load_bc(&mut ctx, "BID-A");
+    navigate_to_data_html_async(
+        &mut ctx,
+        1,
+        r#"<!doctype html><style>
+        select { display:block; width:200px; padding:0; border:0; font:16px/20px sans-serif }
+        option { width:40px; height:60px; min-height:0; padding:0 }
+        </style>"#,
+    )
+    .await;
+    let sample = ctx
+        .evaluate_fixture_expression(
+            r#"(() => {
+                const cases = {
+                    'inline-block': 'display:inline-block',
+                    'float': 'float:left',
+                    'block-in-float': '',
+                    'inline-in-fixed-float': 'display:inline-block',
+                    'table-cell': 'display:table-cell',
+                    'table-caption': 'display:table-caption',
+                    'stretched-cell': 'display:table-cell;height:20px',
+                };
+                return Object.fromEntries(Object.entries(cases).map(([name, style]) => {
+                    const select = document.createElement('select');
+                    select.size = 2;
+                    const option = new Option('Tall');
+                    option.style.cssText = style;
+                    if (name === 'block-in-float' || name === 'inline-in-fixed-float') {
+                        const inline = document.createElement('span');
+                        inline.style.cssText = 'display:inline-block;width:1px;height:1px';
+                        const wrapper = document.createElement('div');
+                        wrapper.style.cssText = 'float:left;width:100px';
+                        if (name === 'inline-in-fixed-float') wrapper.style.height = '20px';
+                        wrapper.append(option);
+                        select.append(inline, wrapper);
+                    } else {
+                        select.append(option);
+                    }
+                    if (name === 'stretched-cell') {
+                        const sibling = document.createElement('div');
+                        sibling.style.cssText = 'display:table-cell;height:60px';
+                        select.append(sibling);
+                    }
+                    document.body.append(select);
+                    return [name, [option.getBoundingClientRect().height,
+                                   select.getBoundingClientRect().height]];
+                }));
+            })()"#,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sample["value"],
+        json!({
+            "inline-block": [60, 120],
+            "float": [60, 40],
+            "block-in-float": [60, 120],
+            "inline-in-fixed-float": [60, 120],
+            "table-cell": [60, 120],
+            "table-caption": [60, 120],
+            "stretched-cell": [60, 120],
+        }),
+        "{sample}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn get_content_quads_returns_single_quad_for_element() {
     let mut ctx = TestContext::new();
     load_bc(&mut ctx, "BID-A");

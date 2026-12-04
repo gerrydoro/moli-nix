@@ -224,7 +224,7 @@ impl PendingDocumentNavigation {
             }
         };
         let response = match response {
-            PreparedFetchNavigationResponse::Captured(response) => match *response {
+            PreparedFetchNavigationResponse::Captured(response) => match response {
                 Ok(response) => response.run().await,
                 Err(error) => Err(error),
             },
@@ -481,7 +481,7 @@ pub(super) fn start_fulfill(
         }
     };
     let access = conn.protocol_state_access();
-    let termination = NavigationTermination::new(conn, owner, token, navigation);
+    let mut termination = NavigationTermination::new(conn, owner, token, navigation);
     let Some(token) = token.cloned() else {
         return finish_untracked_navigation(navigation, Vec::new());
     };
@@ -493,33 +493,65 @@ pub(super) fn start_fulfill(
             response_headers,
             decoded_body,
         } => {
-            let client = pending.reserved_service_worker_client;
-            conn.prepare_synthetic_navigation_response(
-                Some(&token),
-                &navigation,
-                navigation.requested_url.clone(),
+            use super::document_request::{PreparedFulfilledNavigation, RedirectNavigation};
+            match super::document_request::prepare_fulfilled_navigation(
+                conn,
+                *pending,
                 response_code,
                 response_headers,
-                crate::conn::CapturedBody::from_optional_renderer_synthetic_response_body(
-                    decoded_body,
-                ),
-                pending.request_cookie_report,
-                Default::default(),
-                network::MainDocumentBodyProgressSource::default(),
-            )
-            .map(|response| response.with_service_worker_client(client))
+                decoded_body,
+            ) {
+                Ok(PreparedFulfilledNavigation::Redirect(RedirectNavigation::Continue(next))) => {
+                    let (mut pending, executor) = *next;
+                    pending.interception = Some(executor);
+                    return start_request(
+                        conn,
+                        command_id,
+                        owner,
+                        pending,
+                        None,
+                        None,
+                        termination,
+                    );
+                }
+                Ok(PreparedFulfilledNavigation::Redirect(RedirectNavigation::Paused(plan))) => {
+                    if let Some(termination) = termination.as_mut() {
+                        termination.disarm();
+                    }
+                    let mut output = FetchCommandOutput::default();
+                    output.push_success();
+                    output.extend_plan_as_background_events(
+                        *plan,
+                        navigation.navigate_id,
+                        navigation.owner.session_id(),
+                    );
+                    return FetchCommandTaskStep::Complete(output.into_output_plan());
+                }
+                Ok(PreparedFulfilledNavigation::Redirect(RedirectNavigation::Superseded)) => {
+                    if let Some(termination) = termination.as_mut() {
+                        termination.disarm();
+                    }
+                    return finish_untracked_navigation(&navigation, Vec::new());
+                }
+                Ok(PreparedFulfilledNavigation::Response(response)) => Ok(response),
+                Err(error) => Err(error),
+            }
         }
         DocumentFulfillment::ResponseTransfer {
             transfer,
             response_code,
             response_headers,
             decoded_body,
-        } => transfer.prepare_synthetic_response(
-            conn,
-            response_code,
-            response_headers,
-            crate::conn::CapturedBody::from_optional_renderer_synthetic_response_body(decoded_body),
-        ),
+        } => transfer
+            .prepare_synthetic_response(
+                conn,
+                response_code,
+                response_headers,
+                crate::conn::CapturedBody::from_optional_renderer_synthetic_response_body(
+                    decoded_body,
+                ),
+            )
+            .map(Box::new),
     };
     start(
         command_id,
@@ -527,9 +559,7 @@ pub(super) fn start_fulfill(
         access,
         token,
         navigation,
-        DocumentNavigationResponse::Prepared(PreparedFetchNavigationResponse::Captured(Box::new(
-            response,
-        ))),
+        DocumentNavigationResponse::Prepared(PreparedFetchNavigationResponse::Captured(response)),
         Vec::new(),
         termination,
     )
@@ -604,10 +634,11 @@ pub(super) fn start_cancel_auth(
         .terminal_response_is_failed_proxy_connect()
     {
         let head = response.response();
-        let progress = network::response_stage_main_document_navigation_network_progress(
+        let progress = network::fetch_navigation_network_progress(
             conn,
             &pending.navigation,
             pending.request_cookie_report.as_ref(),
+            true,
         );
         let mut events = Vec::new();
         progress.emit_response_without_extra_info_into_background_events(
@@ -674,6 +705,7 @@ pub(super) fn start_cancel_auth(
         crate::conn::CapturedBody::from_bytes(body),
         journal,
         network::MainDocumentBodyProgressSource::default(),
+        None,
     );
     start(
         command_id,
@@ -681,9 +713,9 @@ pub(super) fn start_cancel_auth(
         access,
         token,
         pending.navigation,
-        DocumentNavigationResponse::Prepared(PreparedFetchNavigationResponse::Captured(Box::new(
-            response,
-        ))),
+        DocumentNavigationResponse::Prepared(PreparedFetchNavigationResponse::Captured(
+            response.map(Box::new),
+        )),
         Vec::new(),
         termination,
     )

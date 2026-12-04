@@ -243,6 +243,15 @@ where
     if let Some(background) = propagated_background {
         let transform = capture.viewport_to_surface;
         let paint_space = PaintSpace::ROOT.with_outer_transform(transform);
+        let mut canvas = capture.viewport_rect;
+        if capture.print_document {
+            // A short final band can start anywhere in the document. Allow
+            // another full printable page beyond its end, including when
+            // horizontal overflow causes the PDF to shrink the document.
+            let width_fit = (canvas.width / projection.viewport.css_width as f32).max(1.0);
+            canvas.height += (projection.viewport.css_height as f32 + 1.0) * width_fit;
+            canvas.width += 1.0;
+        }
         let mut text_clip_mask = |snapshot: &mut PaintSnapshot| {
             project_background_text_clip_mask(
                 projection,
@@ -256,12 +265,16 @@ where
         };
         project_background_layers(
             &projection.world.boxes[background],
-            BoxAreas::for_rect(capture.viewport_rect),
+            BoxAreas::for_rect(canvas),
+            capture.print_document.then_some(capture.viewport_rect),
             paint_space,
             projection.css_images,
             &mut snapshot,
             &mut text_clip_mask,
         );
+        if capture.print_document {
+            snapshot.print_canvas_end = snapshot.fragments.len();
+        }
     }
 
     let mut context_cull_regions = Vec::new();
@@ -660,7 +673,7 @@ where
                 );
                 project_collapsed_table_borders(projection, id, &mut snapshot);
             }
-            PaintOrderEvent::BoxOutline(id) => {
+            PaintOrderEvent::Scrollbar(id) => {
                 let index = projection.world.boxes.index_of(id);
                 let geometry = projection.geometry(index);
                 let is_root = id == projection.world.root;
@@ -668,8 +681,7 @@ where
                     && let Some(controls) = projection.scrollbar_controls(index)
                     && projection.world.boxes[index].style.is_visible()
                 {
-                    let scrollbar_clip = if is_root { None } else { geometry.clip_chain };
-                    active_clips.transition_to(projection, scrollbar_clip, &mut snapshot);
+                    active_clips.transition_to(projection, controls.clip_chain, &mut snapshot);
                     let space = if is_root {
                         PaintSpace::ROOT
                     } else {
@@ -681,6 +693,9 @@ where
                         &mut snapshot,
                     );
                 }
+            }
+            PaintOrderEvent::BoxOutline(id) | PaintOrderEvent::EndBoxGroup(id) => {
+                let geometry = projection.geometry(projection.world.boxes.index_of(id));
                 active_clips.transition_to(projection, geometry.clip_chain, &mut snapshot);
                 project_box_outline(projection, id, &mut snapshot);
             }
@@ -1026,6 +1041,7 @@ fn project_box_background<N>(
         project_background_layers(
             layout_box,
             areas,
+            None,
             paint_space,
             projection.css_images,
             snapshot,

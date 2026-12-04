@@ -192,6 +192,53 @@ pub fn stylesheet_import_urls_with_stylo(css_text: &str, base_url: &Url) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use style::shared_lock::ToCssWithGuard;
+
+    #[test]
+    fn detached_stylesheet_clone_preserves_nested_declarations() {
+        let base = Url::parse("https://example.test/").unwrap();
+        let stylesheet = parse_detached_author_stylesheet_with_stylo(
+            r#"@import "child.css" screen;
+               @layer theme {
+                   .target {
+                       & .child { color: blue; }
+                       color: red;
+                   }
+               }"#,
+            &base,
+            QuirksMode::NoQuirks,
+        );
+        let lock = SharedRwLock::new();
+        let copy = clone_detached_stylesheet_contents_with_stylo(&stylesheet, &lock);
+        let (original, copied) = {
+            let original_guard = stylesheet.shared_lock.read();
+            let guard = lock.read();
+            let original = &stylesheet.contents(&original_guard).rules(&original_guard)[1];
+            let copied = &copy.rules(&guard)[1];
+            assert_eq!(
+                copied.to_css_string(&guard),
+                original.to_css_string(&original_guard)
+            );
+            let declaration_block = |rule: &CssRule, guard: &_| {
+                let style_rule = &rule.children(guard)[0];
+                let CssRule::NestedDeclarations(rule) = &style_rule.children(guard)[1] else {
+                    panic!("expected a nested declarations rule");
+                };
+                rule.read_with(guard).block.clone()
+            };
+            (
+                declaration_block(original, &original_guard),
+                declaration_block(copied, &guard),
+            )
+        };
+        *copied.write_with(&mut lock.write()) = Default::default();
+        assert!(copied.read_with(&lock.read()).is_empty());
+        assert!(
+            !original
+                .read_with(&stylesheet.shared_lock.read())
+                .is_empty()
+        );
+    }
 
     #[test]
     fn discovers_native_imports_in_rule_order_and_resolves_the_parser_base() {

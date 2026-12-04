@@ -11,11 +11,13 @@ use krilla::{
 };
 use moli_layout::{
     PaintBlendMode, PaintCaptureSurface, PaintColor, PaintCompositeMode, PaintFragment,
-    PaintGlyphRun, PaintImage, PaintSnapshot, PaintSvgImage, PaintTransform2D,
+    PaintGlyphRun, PaintImage, PaintShape, PaintSnapshot, PaintSvgImage, PaintTransform2D,
 };
 use peniko::kurbo::{Affine, PathEl, Rect, Shape};
 
-use super::{PdfError, text::FontCache};
+use super::{PdfError, PdfPages, text::FontCache};
+
+const EFFECT_RASTER_SCALE: f32 = 2.0;
 
 pub(super) fn transform(affine: Affine) -> Transform {
     let [a, b, c, d, e, f] = affine.as_coeffs().map(|v| v as f32);
@@ -55,6 +57,14 @@ pub(super) fn fill(color: PaintColor) -> Fill {
         .into(),
         opacity: unit(color.alpha),
         rule: FillRule::NonZero,
+    }
+}
+
+pub(super) fn fill_rect(surface: &mut Surface<'_>, rect: Rect, color: PaintColor) {
+    if let Some(path) = path(&rect) {
+        surface.set_fill(Some(fill(color)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
     }
 }
 
@@ -113,7 +123,8 @@ pub(super) struct PdfPainter<'a, 's> {
     pub surface: &'a mut Surface<'s>,
     snapshot: &'a PaintSnapshot,
     pub source: Rect,
-    page_height: f64,
+    points_per_css_pixel: f64,
+    pages: &'a PdfPages,
     page_index: usize,
     fonts: &'a mut FontCache,
     images: &'a mut HashMap<(usize, bool), Image>,
@@ -126,7 +137,8 @@ impl<'a, 's> PdfPainter<'a, 's> {
         surface: &'a mut Surface<'s>,
         snapshot: &'a PaintSnapshot,
         source: Rect,
-        page_height: f64,
+        points_per_css_pixel: f64,
+        pages: &'a PdfPages,
         page_index: usize,
         fonts: &'a mut FontCache,
         images: &'a mut HashMap<(usize, bool), Image>,
@@ -135,7 +147,8 @@ impl<'a, 's> PdfPainter<'a, 's> {
             surface,
             snapshot,
             source,
-            page_height,
+            points_per_css_pixel,
+            pages,
             page_index,
             fonts,
             images,
@@ -143,24 +156,23 @@ impl<'a, 's> PdfPainter<'a, 's> {
                 0.0,
                 0.0,
                 source.x1,
-                snapshot.surface.css_height as f64,
+                f64::from(snapshot.surface.css_height).max(source.y1),
             )],
             clip_shapes: Vec::new(),
             layers: Vec::new(),
         }
     }
     pub fn fill_canvas(&mut self) {
-        self.surface
-            .set_fill(Some(fill(self.snapshot.canvas_color)));
-        self.surface.set_stroke(None);
-        if let Some(path) = path(&self.source.intersect(Rect::new(
-            0.0,
-            0.0,
-            self.snapshot.surface.css_width as f64,
-            self.snapshot.surface.css_height as f64,
-        ))) {
-            self.surface.draw_path(&path);
-        }
+        fill_rect(
+            self.surface,
+            self.source.intersect(Rect::new(
+                0.0,
+                0.0,
+                f64::from(self.snapshot.surface.css_width),
+                f64::from(self.snapshot.surface.css_height),
+            )),
+            self.snapshot.canvas_color,
+        );
     }
     pub fn paint(
         &mut self,
@@ -182,6 +194,10 @@ impl<'a, 's> PdfPainter<'a, 's> {
                     self.effect_text(&fragments[i..=end])?;
                 }
                 i = end + 1;
+                continue;
+            }
+            if self.outside_page(fragment) {
+                i += 1;
                 continue;
             }
             match fragment {
@@ -256,13 +272,16 @@ impl<'a, 's> PdfPainter<'a, 's> {
                     // Share the existing lowering of border styles, decorations,
                     // gradients and SVG paths. Text bypasses AnyRender entirely.
                     let mut scene = Scene::new();
+                    let output = self
+                        .source
+                        .intersect(*self.clips.last().expect("document clip"));
                     crate::scene::paint_fragment(
                         &mut scene,
                         self.snapshot,
                         fragment,
                         1.0,
-                        self.source
-                            .intersect(*self.clips.last().expect("document clip")),
+                        output,
+                        output,
                     );
                     if supported(&scene) {
                         self.commands(scene)?;
@@ -274,6 +293,51 @@ impl<'a, 's> PdfPainter<'a, 's> {
             i += 1;
         }
         Ok(())
+    }
+    fn outside_page(&self, fragment: &PaintFragment) -> bool {
+        let (rect, matrix) = match fragment {
+            PaintFragment::Fill {
+                shape: PaintShape::Rect(rect) | PaintShape::RoundedRect { rect, .. },
+                transform,
+                ..
+            } => (*rect, *transform),
+            PaintFragment::Border {
+                rect, transform, ..
+            }
+            | PaintFragment::Image(PaintImage {
+                destination: rect,
+                transform,
+                ..
+            }) => {
+                let Some(rect) = self.snapshot.pixel_grid().snap_rect(*rect) else {
+                    return false;
+                };
+                (rect, *transform)
+            }
+            _ => return false,
+        };
+        let Some(rect) = crate::geometry::to_backend_rect(rect) else {
+            return false;
+        };
+        let matrix = crate::geometry::to_backend_transform(matrix);
+        let bounds = matrix.transform_rect_bbox(rect);
+        // Allow for antialiasing and the conversion to PDF's f32 coordinates.
+        // Include the operands so a large translation cannot hide rounding error.
+        let [a, b, c, d, x, y] = matrix.as_coeffs();
+        let max_x = rect.x0.abs().max(rect.x1.abs());
+        let max_y = rect.y0.abs().max(rect.y1.abs());
+        let rounding = (a.abs().max(b.abs()) * max_x
+            + c.abs().max(d.abs()) * max_y
+            + x.abs().max(y.abs())
+            + self.source.y1.abs().max(self.source.x1.abs()))
+            * f64::from(f32::EPSILON)
+            * 4.0;
+        let page = self.source.inflate(1.0 + rounding, 1.0 + rounding);
+        bounds.is_finite()
+            && (bounds.x1 < page.x0
+                || bounds.x0 > page.x1
+                || bounds.y1 < page.y0
+                || bounds.y0 > page.y1)
     }
     fn push_clip(&mut self, shape: &moli_layout::PaintShape, matrix: PaintTransform2D) {
         self.clip_shapes.push(PaintFragment::PushClip {
@@ -298,7 +362,7 @@ impl<'a, 's> PdfPainter<'a, 's> {
             *self.clips.last().unwrap(),
             self.source,
             &self.clip_shapes,
-            self.page_height,
+            self.pages,
             self.page_index,
             invisible,
         )
@@ -445,9 +509,23 @@ impl<'a, 's> PdfPainter<'a, 's> {
             return Ok(false);
         }
         let bounds = bounds.expand();
+        let width = bounds.width() as f32;
+        let height = bounds.height() as f32;
+        let raster_scale = if matches!(fragments, [PaintFragment::Tiles(_)]) {
+            // A grid can fill a whole page even when wide CSS content has
+            // been shrunk to fit. Rasterize at the unscaled print density
+            // (192 dpi), subject to the raster budget on large sheets.
+            let print_scale = self.points_per_css_pixel as f32 * (96.0 / 72.0);
+            // Reserve a pixel for rounding up each axis in the rasterizer.
+            let max_axis = ((crate::MAX_TRANSIENT_RASTER_BYTES / 4).isqrt() - 1) as f32;
+            (EFFECT_RASTER_SCALE * print_scale)
+                .min(EFFECT_RASTER_SCALE)
+                .min(max_axis / width.max(height))
+        } else {
+            EFFECT_RASTER_SCALE
+        };
         let mut snapshot = PaintSnapshot::new(self.snapshot.viewport, PaintColor::TRANSPARENT);
-        snapshot.surface =
-            PaintCaptureSurface::new(bounds.width() as f32, bounds.height() as f32, 2.0);
+        snapshot.surface = PaintCaptureSurface::new(width, height, raster_scale);
         snapshot.fonts = self.snapshot.fonts.clone();
         snapshot.images = self.snapshot.images.clone();
         snapshot.svg_images = self.snapshot.svg_images.clone();
@@ -486,7 +564,8 @@ impl<'a, 's> PdfPainter<'a, 's> {
             self.surface.push_opacity(unit(opacity));
         }
         self.surface.push_transform(&transform(
-            Affine::translate((bounds.x0, bounds.y0)) * Affine::scale(0.5),
+            Affine::translate((bounds.x0, bounds.y0))
+                * Affine::scale(f64::from(raster_scale).recip()),
         ));
         self.surface.draw_image(
             Image::from_rgba8(image.rgba, image.width, image.height),

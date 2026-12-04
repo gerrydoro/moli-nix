@@ -31,7 +31,9 @@ use super::{
 };
 use crate::network::{BrowserResourceRuntimeOwner, BrowserResourceRuntimeOwnerRoot};
 use crate::protocol_types::OptionalResourceFetchMask;
-use crate::types::{SubresourceResourceType, SubresourceResponseBodyWriter};
+use crate::types::{
+    SubresourceRequestInitiatorType, SubresourceResourceType, SubresourceResponseBodyWriter,
+};
 
 // These transport/cache tests use browser navigation semantics; origin policy
 // tests below construct their own explicit origin.
@@ -753,6 +755,42 @@ fn memory_caches_partition_explicit_origin_independently_of_referrer() -> Result
 }
 
 #[test]
+fn script_text_memory_cache_key_partitions_request_header_lifetimes() -> Result<()> {
+    let url = Url::parse("https://scripts.test/app.js")?;
+    let mut scoped = Request::new_browser(
+        "GET",
+        url.clone(),
+        None,
+        vec![],
+        moli_url::WebOrigin::from_url(&url),
+    )
+    .with_script_fetch_metadata(ScriptFetchRequestMetadata::default());
+    let mut persistent = scoped.clone();
+    let headers: moli_fetch::RequestHeaders =
+        vec![("x-parser-probe".to_owned(), "value".to_owned())].into();
+    moli_fetch::RequestOverrides {
+        headers: Some(moli_fetch::RequestHeaderOverride::current_request(
+            headers.clone(),
+            None,
+        )),
+        ..Default::default()
+    }
+    .apply(&mut scoped);
+    moli_fetch::RequestOverrides {
+        headers: Some(moli_fetch::RequestHeaderOverride::RedirectChain(headers)),
+        ..Default::default()
+    }
+    .apply(&mut persistent);
+    assert_eq!(scoped.request_headers, persistent.request_headers);
+    assert_ne!(
+        super::script_text_cache_key(&scoped),
+        super::script_text_cache_key(&persistent),
+        "equal first-hop headers must not hide a different redirect header list"
+    );
+    Ok(())
+}
+
+#[test]
 fn script_text_memory_cache_key_partitions_credentials_and_cookie_context() -> Result<()> {
     let url = Url::parse("https://scripts.test/app.js")?;
     let base_request = || {
@@ -974,7 +1012,7 @@ async fn browser_resource_text_rejects_cors_redirect_destination_before_reading_
         .with_browser_request_metadata(BrowserRequestMetadata::Fetch);
     let error = timeout(
         Duration::from_secs(5),
-        loader.fetch_browser_resource_text(request),
+        loader.fetch_browser_resource_text(request, None),
     )
     .await?
     .expect_err("reject the CORS response while its body is still pending");
@@ -989,7 +1027,7 @@ async fn browser_resource_text_rejects_cors_redirect_destination_before_reading_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn browser_resource_text_checks_cors_on_a_shared_script_cache_hit() -> Result<()> {
+async fn resource_text_checks_cors_on_a_shared_script_cache_hit() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}/app.js", listener.local_addr()?))?;
     let server = tokio::spawn(async move {
@@ -1011,14 +1049,23 @@ async fn browser_resource_text_checks_cors_on_a_shared_script_cache_hit() -> Res
         .await?;
     server.await??;
 
-    let error = loader
-        .fetch_browser_resource_text(request)
-        .await
-        .expect_err("a shared transport response must still pass the resource's CORS check");
-    assert_eq!(
-        error.to_string(),
-        "CORS check failed: no Access-Control-Allow-Origin for http://document.test"
-    );
+    let document_outcome = loader
+        .fetch_resource_text(
+            request.clone(),
+            SubresourceResourceType::Script,
+            SubresourceRequestInitiatorType::Script,
+            None,
+        )
+        .await;
+    let browser_response = loader.fetch_browser_resource_text(request, None).await;
+    for response in [document_outcome.response, browser_response] {
+        let error = response
+            .expect_err("a shared transport response must still pass the resource's CORS check");
+        assert_eq!(
+            error.to_string(),
+            "CORS check failed: no Access-Control-Allow-Origin for http://document.test"
+        );
+    }
     Ok(())
 }
 

@@ -101,7 +101,7 @@ pub(super) fn record_main_parser_blocking_applied_preload_network_result(
     if let Some(applied) = applied_preload
         && let Some(network_result) = applied.network_result.as_deref()
     {
-        page_vm.vm_mut().record_script_subresource_network_result(
+        page_vm.vm_mut().record_script_resource_timing(
             script.initiator_url.clone(),
             script.url.clone(),
             network_result,
@@ -165,21 +165,6 @@ fn spawn_parser_blocking_script_source_load(
     let resource_loader = page_vm.main_document_resource_loader();
     let resource_task_runner = resource_loader.task_runner();
     let loader = resource_loader.request_client().clone();
-    if page_vm
-        .vm()
-        .should_intercept_parser_script_source_fetch(&script)
-    {
-        let browser_context_runtime = page_vm.runtime_hooks.browser_context_runtime.clone();
-        return page_vm
-            .vm_mut()
-            .start_parser_script_source_fetch_interception(
-                script,
-                loader,
-                resource_task_runner,
-                browser_context_runtime,
-                Some(document_character_set),
-            );
-    }
     let Some((browser_context_runtime, client_id)) = page_vm
         .vm()
         .service_worker_subresource_fetch_context(&script.url)
@@ -194,7 +179,6 @@ fn spawn_parser_blocking_script_source_load(
         );
     };
 
-    let document_url = page_vm.vm().document_runtime.document_url().clone();
     crate::planning::spawn_service_worker_aware_external_script_source_load(
         script,
         resource_loader.fetch_context().request_origin(),
@@ -202,9 +186,7 @@ fn spawn_parser_blocking_script_source_load(
         resource_task_runner,
         Some(document_character_set),
         Some(request_resource_type),
-        browser_context_runtime,
-        client_id,
-        document_url,
+        resource_loader.service_worker_context(browser_context_runtime, client_id),
         None,
     )
 }

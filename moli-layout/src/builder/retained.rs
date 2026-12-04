@@ -1,15 +1,18 @@
 use super::*;
-use crate::taffy_tree::positioned_scope::{
-    PositionedScope, reusable_positioned_box, scope_members, supported_scope_member,
+use crate::taffy_tree::{
+    NumericTree,
+    relayout_scope::{
+        BoundarySnapshot, RelayoutRejection, RelayoutScope, scope_members, validate_scope_member,
+    },
 };
-use crate::{LayoutNamespace, LayoutSourceChange};
+use crate::{LayoutCssImageReference, LayoutNamespace, LayoutSourceChange};
 
 #[cfg(test)]
 mod tests;
 
 fn can_refresh_style(style: &ResolvedLayoutStyle) -> bool {
     style.uses_horizontal_writing_mode()
-        && !style.is_out_of_flow()
+        && (!style.is_out_of_flow() || style.is_absolute_positioned())
         && !style.is_floated()
         && style
             .stylo_computed_values()
@@ -61,6 +64,7 @@ pub(crate) fn can_retain_root<N: Copy + std::fmt::Debug + Eq + std::hash::Hash>(
 ) -> bool {
     let root = &world.boxes[world.root];
     root.source.is_some()
+        && !root.style.is_out_of_flow()
         && !matches!(
             root.style.display(),
             LayoutDisplay::None | LayoutDisplay::Contents
@@ -95,13 +99,101 @@ struct RestyledChildren {
 }
 
 struct RetainedBoxes<N> {
-    positioned_scope: bool,
+    original_count: usize,
     sources: HashMap<N, LayoutBoxId>,
     display_contents: HashMap<N, Vec<LayoutBoxId>>,
     css_image_sources: HashSet<N>,
     split_inline_sources: HashSet<N>,
     rebuilt_in_place: HashSet<LayoutBoxId>,
     pruned_sources: bool,
+}
+
+impl<N: Copy + std::fmt::Debug + Eq + std::hash::Hash> RetainedBoxes<N> {
+    fn take(world: &mut LayoutWorld<N>, split_inline_sources: HashSet<N>) -> Self {
+        Self {
+            original_count: world.boxes.len(),
+            sources: std::mem::take(&mut world.source_mapping),
+            display_contents: std::mem::take(&mut world.display_contents_mapping),
+            css_image_sources: world
+                .css_image_references
+                .iter()
+                .map(|reference| reference.source)
+                .collect(),
+            split_inline_sources,
+            rebuilt_in_place: HashSet::new(),
+            pruned_sources: false,
+        }
+    }
+
+    fn finish(
+        mut self,
+        world: &mut LayoutWorld<N>,
+        mut images: Vec<LayoutCssImageReference<N>>,
+        replaced_sources: Option<&HashSet<N>>,
+    ) -> Result<Option<(usize, usize, bool)>, LayoutError> {
+        let mut sources = std::mem::take(&mut world.source_mapping);
+        let rebuilt_sources = sources.len();
+        if let Some(replaced_sources) = replaced_sources {
+            for node in replaced_sources {
+                self.sources.remove(node);
+                self.display_contents.remove(node);
+            }
+            if sources
+                .keys()
+                .chain(world.display_contents_mapping.keys())
+                .any(|node| {
+                    self.sources.contains_key(node) || self.display_contents.contains_key(node)
+                })
+            {
+                return Ok(None);
+            }
+            self.sources.extend(sources);
+            sources = self.sources;
+            world.display_contents_mapping.extend(self.display_contents);
+            world
+                .css_image_references
+                .retain(|image| !replaced_sources.contains(&image.source));
+            world.css_image_references.append(&mut images);
+        } else {
+            world.css_image_references = images;
+        }
+
+        let mut live_count = 0;
+        let mut retained_count = 0;
+        let mut has_floats = false;
+        for (id, layout_box, depth) in world.boxes_in_tree_order() {
+            crate::error::check_layout_depth(depth)?;
+            live_count += 1;
+            retained_count += usize::from(
+                world.boxes.index_of(id) < self.original_count
+                    && !self.rebuilt_in_place.contains(&id),
+            );
+            has_floats = has_floats || layout_box.style.is_floated();
+            // Clean branches never return to the DOM or style resolver.
+            if self.pruned_sources
+                && let Some(node) = layout_box.source
+            {
+                sources.entry(node).or_insert(id);
+            }
+        }
+        let pruned_sources = sources.len() - rebuilt_sources;
+        world.source_mapping = sources;
+        // A scoped refresh can keep the probes of an unchanged numeric tree.
+        // They are numeric children and do not appear in the formatting walk.
+        let probes = world
+            .numeric_tree
+            .as_ref()
+            .filter(|tree| replaced_sources.is_some() && tree.covers(world.boxes.len()))
+            .map_or(0, |tree| tree.positioned_static_placeholders().count());
+        if live_count + probes != world.boxes.len() {
+            let live = world
+                .boxes_in_tree_order()
+                .map(|(id, _, _)| (id, ()))
+                .collect();
+            world.retain_reachable(&live);
+        }
+        Ok(Some((retained_count, pruned_sources, !has_floats)))
+    }
 }
 
 struct DirtyBoxPaths<N> {
@@ -182,21 +274,25 @@ fn layout_root_matches_source<S: LayoutSource>(source: &S, world: &LayoutWorld<S
 
 #[cold]
 #[inline(never)]
-pub(crate) fn select_positioned_scope<S, R>(
+pub(crate) fn select_relayout_scope<S, R>(
     source: &S,
     styles: &mut R,
     world: &LayoutWorld<S::NodeId>,
     changes: &[LayoutSourceChange<S::NodeId>],
-) -> Option<(Box<PositionedScope>, HashSet<LayoutBoxId>)>
+) -> Option<RelayoutScope<S::NodeId>>
 where
     S: LayoutSource,
     R: LayoutStyleResolver<S::NodeId>,
 {
-    let layouts = world.positioned_layouts.as_ref()?;
-    if layouts.is_empty() || !layout_root_matches_source(source, world) {
+    let layouts = world
+        .relayout_boundaries
+        .as_ref()
+        .filter(|layouts| !layouts.is_empty())?;
+    if !layout_root_matches_source(source, world) {
         return None;
     }
-    let mut root = None;
+    let mut common = None::<Vec<LayoutBoxId>>;
+    let mut damage = Vec::new();
     for &change in changes {
         let node = match change {
             LayoutSourceChange::Node(node)
@@ -204,18 +300,34 @@ where
             | LayoutSourceChange::Subtree(node) => node,
             LayoutSourceChange::Scroll(_) => continue,
         };
-        let boundary =
-            std::iter::successors(source.flat_parent(node), |&node| source.flat_parent(node))
-                .enumerate()
-                .take_while(|(depth, _)| crate::error::check_layout_depth(*depth).is_ok())
-                .filter_map(|(_, ancestor)| world.source_box(ancestor))
-                .find(|&id| layouts.contains(id));
-        if let Some(boundary) = boundary
-            && root.is_none_or(|root| root == boundary)
+        let mut candidates = Vec::new();
+        let mut ancestor = node;
+        // A native child-list mutation is reported on its parent. Include
+        // that node as a candidate, then verify its own inputs below.
+        for depth in 0.. {
+            crate::error::check_layout_depth(depth).ok()?;
+            if let Some(id) = world.source_box(ancestor)
+                && layouts.get(id).is_some()
+            {
+                candidates.push(id);
+            }
+            if ancestor == source.root() {
+                break;
+            }
+            ancestor = source.flat_parent(ancestor)?;
+        }
+        if common
+            .as_ref()
+            .and_then(|roots| roots.first())
+            .is_some_and(|root| candidates.contains(root))
         {
-            root = Some(boundary);
-        } else if !matches!(change, LayoutSourceChange::ElementStyle(_))
-            || !world.source_box(node).is_some_and(|id| {
+            damage.push(node);
+            continue;
+        }
+        // The resolver can report style damage from an intermediate
+        // computation even when the current style matches the publication.
+        if matches!(change, LayoutSourceChange::ElementStyle(_))
+            && world.source_box(node).is_some_and(|id| {
                 styles.can_reuse_element_style(node, &world.boxes[id].style)
                     && !world
                         .boxes
@@ -223,35 +335,104 @@ where
                         .any(|item| item.owner == Some(node) && item.pseudo.is_some())
             })
         {
+            continue;
+        }
+        damage.push(node);
+        if candidates.is_empty() {
             return None;
         }
+        if let Some(common) = &mut common {
+            common.retain(|root| candidates.contains(root));
+            if common.is_empty() {
+                return None;
+            }
+        } else {
+            common = Some(candidates);
+        }
     }
-    let root = root?;
+    let common = common?;
+    let tree = match RelayoutScope::validate_document(world) {
+        Ok(tree) => tree,
+        Err(reason) => {
+            reason.trace("selection", None);
+            return None;
+        }
+    };
+    let mut rejection = None;
+    for root in common {
+        let snapshot = layouts
+            .get(root)
+            .expect("candidate has a boundary snapshot");
+        match prepare_relayout_candidate(source, styles, world, tree, root, snapshot, &damage) {
+            Ok(scope) => return Some(scope),
+            Err(reason) => {
+                rejection.get_or_insert(reason);
+            }
+        }
+    }
+    if let Some(reason) = rejection {
+        reason.trace("selection", None);
+    }
+    None
+}
+
+fn prepare_relayout_candidate<S, R>(
+    source: &S,
+    styles: &mut R,
+    world: &LayoutWorld<S::NodeId>,
+    tree: &NumericTree,
+    root: LayoutBoxId,
+    snapshot: &BoundarySnapshot<S::NodeId>,
+    damage: &[S::NodeId],
+) -> Result<RelayoutScope<S::NodeId>, RelayoutRejection>
+where
+    S: LayoutSource,
+    R: LayoutStyleResolver<S::NodeId>,
+{
     let item = &world.boxes[root];
-    let node = item.source?;
-    if !reusable_positioned_box(item) || !styles.can_reuse_element_style(node, &item.style) {
-        return None;
+    let node = item.source.expect("boundary has a source");
+    if snapshot.source_parent.is_none()
+        || source.flat_parent(node) != snapshot.source_parent
+        || source.element_semantics(node).as_ref() != item.element_semantics()
+        || !styles.can_reuse_element_style(node, &item.style)
+    {
+        return Err(RelayoutRejection::ExternalInputsChanged);
     }
     let members = scope_members(world, root);
-    let scope = PositionedScope::prepare(world, root, &members)?;
-    Some((Box::new(scope), members))
+    // Moves can leave an old contribution elsewhere in the formatting
+    // tree even if all the current paths meet at this boundary.
+    if members.iter().any(|&id| {
+        let item = &world.boxes[id];
+        item.owner == Some(node) && item.pseudo.is_some()
+    }) || damage.iter().any(|node| {
+        world
+            .source_box(*node)
+            .is_some_and(|id| !members.contains(&id))
+            || world
+                .display_contents_mapping
+                .get(node)
+                .is_some_and(|ids| ids.iter().any(|id| !members.contains(id)))
+    }) {
+        return Err(RelayoutRejection::ExternalInputsChanged);
+    }
+    RelayoutScope::prepare(world, tree, root, snapshot, members)
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn refresh_positioned_scope<S, R>(
+pub(crate) fn refresh_relayout_scope<S, R>(
     source: &S,
     styles: &mut R,
     world: &mut LayoutWorld<S::NodeId>,
-    root: LayoutBoxId,
-    previous_members: HashSet<LayoutBoxId>,
+    scope: &mut RelayoutScope<S::NodeId>,
     changes: &[LayoutSourceChange<S::NodeId>],
 ) -> Result<Option<(usize, usize)>, LayoutError>
 where
     S: LayoutSource,
     R: LayoutStyleResolver<S::NodeId>,
 {
-    let original_count = world.boxes.len();
+    let root = scope.root;
+    let previous_members = &scope.members;
     let node = world.boxes[root]
         .source
         .expect("selected boundary has a source");
@@ -266,6 +447,11 @@ where
         .iter()
         .filter_map(|&id| world.boxes[id].source)
         .collect();
+    if !world.grid_layout_outputs.is_empty() {
+        for id in previous_members {
+            world.grid_layout_outputs.remove(id);
+        }
+    }
     previous_sources.extend(world.display_contents_mapping.iter().filter_map(
         |(&node, children)| {
             children
@@ -274,55 +460,38 @@ where
                 .then_some(node)
         },
     ));
-    let previous_images = std::mem::take(&mut world.css_image_references);
-    let mut retained = RetainedBoxes {
-        positioned_scope: true,
-        sources: std::mem::take(&mut world.source_mapping),
-        display_contents: std::mem::take(&mut world.display_contents_mapping),
-        css_image_sources: previous_images.iter().map(|image| image.source).collect(),
-        split_inline_sources: previous_members
-            .iter()
-            .filter_map(|&id| {
-                let item = &world.boxes[id];
-                (item.kind == LayoutBoxKind::InlineContinuation)
-                    .then_some(item.owner)
-                    .flatten()
-            })
-            .collect(),
-        rebuilt_in_place: HashSet::new(),
-        pruned_sources: false,
-    };
+    let split_inline_sources = previous_members
+        .iter()
+        .filter_map(|&id| {
+            let item = &world.boxes[id];
+            (item.kind == LayoutBoxKind::InlineContinuation)
+                .then_some(item.owner)
+                .flatten()
+        })
+        .collect();
+    let mut retained = RetainedBoxes::take(world, split_inline_sources);
     let mut roots = Vec::new();
     builder.refresh_box(world, root, node, None, None, &mut retained, &mut roots)?;
-    if roots.as_slice() != [root]
-        || !scope_members(world, root)
-            .iter()
-            .all(|&id| supported_scope_member(&world.boxes[id]))
-    {
+    if roots.as_slice() != [root] {
+        RelayoutRejection::IncompatibleStructure.trace("refresh", None);
         return Ok(None);
     }
-    for node in &previous_sources {
-        retained.sources.remove(node);
-        retained.display_contents.remove(node);
+    let members = scope_members(world, root);
+    for &id in &members {
+        if let Err(reason) = validate_scope_member(&world.boxes[id]) {
+            reason.trace("refresh", None);
+            return Ok(None);
+        }
     }
-    let pruned = retained.sources.len();
-    if world
-        .source_mapping
-        .keys()
-        .any(|node| retained.sources.contains_key(node))
-    {
+    let Some((count, pruned, _)) = retained.finish(
+        world,
+        std::mem::take(&mut builder.css_image_references),
+        Some(&previous_sources),
+    )?
+    else {
+        RelayoutRejection::IncompatibleStructure.trace("refresh", None);
         return Ok(None);
-    }
-    retained.sources.extend(world.source_mapping.drain());
-    world.source_mapping = retained.sources;
-    world
-        .display_contents_mapping
-        .extend(retained.display_contents);
-    world.css_image_references = previous_images
-        .into_iter()
-        .filter(|image| !previous_sources.contains(&image.source))
-        .chain(std::mem::take(&mut builder.css_image_references))
-        .collect();
+    };
     for node in changes
         .iter()
         .filter_map(|change| match *change {
@@ -336,22 +505,7 @@ where
             item.scroll_offset = builder.sample_scroll_offset(node, &item.style);
         }
     }
-    let mut count = 0;
-    let mut live_count = 0;
-    for (id, _, depth) in world.boxes_in_tree_order() {
-        crate::error::check_layout_depth(depth)?;
-        live_count += 1;
-        count += usize::from(
-            world.boxes.index_of(id) < original_count && !retained.rebuilt_in_place.contains(&id),
-        );
-    }
-    if live_count != world.boxes.len() {
-        let live = world
-            .boxes_in_tree_order()
-            .map(|(id, _, _)| (id, ()))
-            .collect();
-        world.retain_reachable(&live);
-    }
+    scope.members = members;
     Ok(Some((count, pruned)))
 }
 
@@ -396,7 +550,6 @@ where
     };
     builder.seen_sources.insert(root_source, root_source);
 
-    let original_count = world.boxes.len();
     let original_body = world.viewport_scroll_policy.defining_body();
     let mut had_floats = false;
     let mut split_inline_sources = HashSet::new();
@@ -409,19 +562,7 @@ where
         }
     }
     let dirty = changes.and_then(|changes| DirtyBoxPaths::collect(source, world, changes));
-    let mut retained = RetainedBoxes {
-        positioned_scope: false,
-        sources: std::mem::take(&mut world.source_mapping),
-        display_contents: std::mem::take(&mut world.display_contents_mapping),
-        css_image_sources: world
-            .css_image_references
-            .drain(..)
-            .map(|reference| reference.source)
-            .collect(),
-        split_inline_sources,
-        rebuilt_in_place: HashSet::new(),
-        pruned_sources: false,
-    };
+    let mut retained = RetainedBoxes::take(world, split_inline_sources);
     if root_style.is_some() {
         retained.rebuilt_in_place.insert(root);
     }
@@ -435,46 +576,26 @@ where
         &mut retained,
         &mut Vec::new(),
     )?;
-    let mut source_mapping = std::mem::take(&mut world.source_mapping);
-    let already_mapped = source_mapping.len();
-    let mut live_count = 0;
-    let mut retained_count = 0;
-    let mut has_floats = false;
-    for (id, layout_box, depth) in world.boxes_in_tree_order() {
-        crate::error::check_layout_depth(depth)?;
-        live_count += 1;
-        retained_count += usize::from(
-            world.boxes.index_of(id) < original_count && !retained.rebuilt_in_place.contains(&id),
-        );
-        has_floats = has_floats || layout_box.style.is_floated();
-        // Clean branches never return to the DOM or style resolver.
-        if retained.pruned_sources
-            && let Some(node) = layout_box.source
-        {
-            source_mapping.entry(node).or_insert(id);
-        }
-    }
-    let pruned_source_count = source_mapping.len() - already_mapped;
-    world.source_mapping = source_mapping;
+    let Some((retained_count, pruned_source_count, no_floats)) = retained.finish(
+        world,
+        std::mem::take(&mut builder.css_image_references),
+        None,
+    )?
+    else {
+        return Ok(None);
+    };
     // The reused root still needs the policy derived from the current body.
     builder.finalize_viewport_scroll_policy(world);
-    world.css_image_references = builder.css_image_references;
     let current_body = world.viewport_scroll_policy.defining_body();
     if original_body != current_body {
         for body in original_body.into_iter().chain(current_body) {
-            world.clear_layout_caches(body);
+            if world.boxes.get(body).is_some() {
+                world.clear_layout_caches(body);
+            }
         }
     }
-
-    if live_count != world.boxes.len() {
-        let live = world
-            .boxes_in_tree_order()
-            .map(|(id, _, _)| (id, ()))
-            .collect();
-        world.retain_reachable(&live);
-    }
     // Taffy's cache key does not include its shared block float context.
-    let reuse_numeric_layout = !had_floats && !has_floats;
+    let reuse_numeric_layout = !had_floats && no_floats;
     Ok(Some((
         retained_count,
         pruned_source_count,
@@ -648,10 +769,7 @@ where
                 let was_split = retained.split_inline_sources.contains(&child);
                 // Incomplete change tracking sends split streams through
                 // full construction to avoid revalidating every descendant.
-                if (!was_split || dirty.is_some())
-                    && (can_refresh_box(old)
-                        || (retained.positioned_scope && reusable_positioned_box(old)))
-                {
+                if (!was_split || dirty.is_some()) && can_refresh_box(old) {
                     // A previously split inline contributes more than its
                     // principal box, even when its source is clean.
                     if !was_split && dirty.is_some_and(|dirty| !dirty.paths.contains(&child)) {
@@ -831,7 +949,9 @@ where
         let (style, before, after) = styles.into_parts();
         let display = style.display();
         let previous_display = old.style.display();
+        // Entering or leaving flow requires the parent to normalize its child stream.
         if !can_refresh_style(&style)
+            || old.style.is_out_of_flow() != style.is_out_of_flow()
             || ((display != previous_display || before.is_some() || after.is_some())
                 && !(has_independent_child_stream(previous_display)
                     && has_independent_child_stream(display)))

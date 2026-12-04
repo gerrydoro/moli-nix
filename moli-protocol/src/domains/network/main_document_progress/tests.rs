@@ -89,12 +89,12 @@ fn completed_events() -> CompletedMainDocumentNetworkEvents {
 }
 
 fn observation_journal(
-    exchanges: Vec<(Vec<(String, String)>, u16, Vec<(String, String)>)>,
+    exchanges: Vec<(usize, Vec<(String, String)>, u16, Vec<(String, String)>)>,
 ) -> NetworkObservationJournal {
     NetworkObservationJournal::from_exchanges(
         exchanges
             .into_iter()
-            .map(|(request_headers, status, response_headers)| {
+            .map(|(hop, request_headers, status, response_headers)| {
                 NetworkExchangeObservation::new(
                     NetworkRequestObservation::new(request_headers),
                     Some(NetworkResponseObservation::new(
@@ -102,6 +102,7 @@ fn observation_journal(
                         moli_fetch::headers_from_byte_strings(&response_headers).unwrap(),
                     )),
                 )
+                .with_redirect_hop(hop)
             })
             .collect(),
     )
@@ -307,7 +308,8 @@ fn failed_redirect_transport_emits_completed_hop_and_final_request_extra_info() 
         NetworkExchangeObservation::new(
             NetworkRequestObservation::new(vec![("X-Request-Hop".to_owned(), "final".to_owned())]),
             None,
-        ),
+        )
+        .with_redirect_hop(1),
     ]);
 
     source.emit_failed_request_progress(&[redirect], &journal);
@@ -576,11 +578,13 @@ fn live_progress_source_serializes_through_progress_emissions() {
     };
     let journal = observation_journal(vec![
         (
+            0,
             vec![("Host".to_owned(), "example.test".to_owned())],
             302,
             vec![("Location".to_owned(), final_url.to_string())],
         ),
         (
+            1,
             vec![("Host".to_owned(), "example.test".to_owned())],
             200,
             vec![("Content-Type".to_owned(), "text/html".to_owned())],
@@ -745,6 +749,7 @@ fn completed_body_extra_info_uses_transport_observed_headers() {
     let mut events = completed_events();
     events.network_extra_info_available = true;
     events = events.with_network_observation_journal(observation_journal(vec![(
+        0,
         vec![
             ("Host".to_owned(), "example.test".to_owned()),
             ("Accept-Encoding".to_owned(), "gzip, deflate".to_owned()),
@@ -787,6 +792,7 @@ fn completed_body_auth_retry_uses_initial_request_and_final_response_observation
     events.network_extra_info_available = true;
     events = events.with_network_observation_journal(observation_journal(vec![
         (
+            0,
             vec![
                 ("Host".to_owned(), "example.test".to_owned()),
                 ("X-Auth-Attempt".to_owned(), "initial".to_owned()),
@@ -798,6 +804,7 @@ fn completed_body_auth_retry_uses_initial_request_and_final_response_observation
             )],
         ),
         (
+            0,
             vec![
                 ("Host".to_owned(), "example.test".to_owned()),
                 ("Proxy-Authorization".to_owned(), "Basic secret".to_owned()),
@@ -838,6 +845,47 @@ fn completed_body_auth_retry_uses_initial_request_and_final_response_observation
 }
 
 #[test]
+fn truncated_redirect_journal_uses_the_actual_final_response_for_extra_info() {
+    let mut journal = observation_journal(vec![(0, Vec::new(), 302, Vec::new())]);
+    let mut attempts = vec![(1, Vec::new(), 401, Vec::new()); 31];
+    attempts.push((1, Vec::new(), 200, Vec::new()));
+    journal.append(observation_journal(attempts));
+    assert!(journal.truncated());
+    assert!(!journal.has_response_observation_for_redirect_hop(2));
+
+    let (source, mut receiver) = live_progress_source();
+    source.emit_response_received(
+        &Url::parse("http://example.test/authenticated").unwrap(),
+        200,
+        &[("X-Final-Response".to_owned(), b"authenticated".to_vec())],
+        &[],
+        &journal,
+        1,
+        journal.has_response_observation_for_redirect_hop(1),
+        false,
+        None,
+    );
+
+    let messages = std::iter::from_fn(|| receiver.try_recv().ok())
+        .filter_map(crate::conn::BackgroundProtocolEvent::into_wire_message)
+        .collect::<Vec<_>>();
+    let extra = messages
+        .iter()
+        .find(|message| message["method"] == "Network.responseReceivedExtraInfo")
+        .expect("final network response ExtraInfo");
+    assert_eq!(extra["params"]["statusCode"], 200);
+    assert_eq!(
+        extra["params"]["headers"]["X-Final-Response"],
+        "authenticated"
+    );
+    let response = messages
+        .iter()
+        .find(|message| message["method"] == "Network.responseReceived")
+        .expect("final response event");
+    assert_eq!(response["params"]["hasExtraInfo"], true);
+}
+
+#[test]
 fn completed_body_revalidation_keeps_raw_304_extra_info() {
     let final_url = Url::parse("http://example.test/revalidated").unwrap();
     let mut events = completed_events();
@@ -845,6 +893,7 @@ fn completed_body_revalidation_keeps_raw_304_extra_info() {
     events.response_status = 200;
     events.response_headers = vec![("X-Merged-Response".to_owned(), b"cached".to_vec())];
     events = events.with_network_observation_journal(observation_journal(vec![(
+        0,
         vec![("If-None-Match".to_owned(), "\"v1\"".to_owned())],
         304,
         vec![("ETag".to_owned(), "\"v1\"".to_owned())],
@@ -934,7 +983,7 @@ fn completed_multipart_redirect_keeps_protocol_text_separate_from_upload_bytes()
         let expected_bytes = replacement
             .map(|replacement| bytes::Bytes::from_static(replacement.as_bytes()))
             .unwrap_or_else(|| upload.clone());
-        let mut redirect = RedirectInfo::from(moli_core::page::NavigationRedirect {
+        let mut redirect = RedirectInfo {
             source: moli_fetch::RedirectSource::Network,
             from_url: request.url.clone(),
             to_url: Url::parse("http://example.test/final").unwrap(),
@@ -949,7 +998,7 @@ fn completed_multipart_redirect_keeps_protocol_text_separate_from_upload_bytes()
             cookie_set_reports: Vec::new(),
             from_cache: false,
             negotiated_http_version: None,
-        });
+        };
         request.follow_redirect(redirect.clone()).unwrap();
         redirect = request.redirect_chain()[0].clone();
         assert_eq!(
@@ -972,7 +1021,7 @@ fn completed_multipart_redirect_keeps_protocol_text_separate_from_upload_bytes()
         context.request_method = "POST".to_owned();
         context.request_body = Some(text.to_owned());
         let mut events = completed_events();
-        events.redirect_chain = vec![redirect.into()];
+        events.redirect_chain = vec![redirect];
         let batches = context.event_batches(&events, &request.url, 0);
         let mut drain = MainDocumentProgressDrain::from_source(
             MainDocumentProgressSource::completed_body(batches),
@@ -1000,7 +1049,7 @@ fn completed_body_http_redirect_emits_correlated_no_cookie_extra_info() {
     let final_url = Url::parse("http://example.test/final").unwrap();
     let mut events = completed_events();
     events.network_extra_info_available = true;
-    events.redirect_chain = vec![moli_core::page::NavigationRedirect {
+    events.redirect_chain = vec![RedirectInfo {
         source: moli_fetch::RedirectSource::Network,
         from_url: Url::parse("http://example.test/start").unwrap(),
         to_url: final_url.clone(),
@@ -1021,11 +1070,13 @@ fn completed_body_http_redirect_emits_correlated_no_cookie_extra_info() {
     }];
     events = events.with_network_observation_journal(observation_journal(vec![
         (
+            0,
             vec![("X-Request-Hop".to_owned(), "initial".to_owned())],
             302,
             vec![("X-Response-Hop".to_owned(), "redirect".to_owned())],
         ),
         (
+            1,
             vec![("X-Request-Hop".to_owned(), "final".to_owned())],
             200,
             vec![("X-Response-Hop".to_owned(), "final".to_owned())],
@@ -1100,7 +1151,7 @@ fn completed_body_http_redirect_emits_correlated_no_cookie_extra_info() {
 fn completed_body_redirect_without_transport_extra_info_keeps_flag_false() {
     let final_url = Url::parse("http://example.test/final").unwrap();
     let mut events = completed_events();
-    events.redirect_chain = vec![moli_core::page::NavigationRedirect {
+    events.redirect_chain = vec![RedirectInfo {
         source: moli_fetch::RedirectSource::Network,
         from_url: Url::parse("http://example.test/start").unwrap(),
         to_url: final_url.clone(),
@@ -1153,6 +1204,7 @@ fn critical_client_hint_restart_keeps_discarded_response_extra_info_separate_fro
     let navigation_url = Url::parse("http://example.test/start").unwrap();
     let journal = observation_journal(vec![
         (
+            0,
             vec![("Sec-CH-UA".to_owned(), "\"Chromium\";v=\"145\"".to_owned())],
             403,
             vec![
@@ -1161,6 +1213,7 @@ fn critical_client_hint_restart_keeps_discarded_response_extra_info_separate_fro
             ],
         ),
         (
+            1,
             vec![
                 ("Sec-CH-UA".to_owned(), "\"Chromium\";v=\"145\"".to_owned()),
                 ("Sec-CH-UA-Arch".to_owned(), "\"x86\"".to_owned()),
@@ -1173,7 +1226,7 @@ fn critical_client_hint_restart_keeps_discarded_response_extra_info_separate_fro
         .with_negotiated_http_version(Some(NegotiatedHttpVersion::Http10))
         .with_network_observation_journal(journal);
     events.network_extra_info_available = true;
-    events.redirect_chain = vec![moli_core::page::NavigationRedirect {
+    events.redirect_chain = vec![RedirectInfo {
         source: moli_fetch::RedirectSource::Internal,
         from_url: navigation_url.clone(),
         to_url: navigation_url.clone(),
@@ -1254,7 +1307,7 @@ fn completed_body_uses_negotiated_protocol_for_redirect_and_final_response() {
     let final_url = Url::parse("https://example.test/final").unwrap();
     let mut events =
         completed_events().with_negotiated_http_version(Some(NegotiatedHttpVersion::Http2));
-    events.redirect_chain = vec![moli_core::page::NavigationRedirect {
+    events.redirect_chain = vec![RedirectInfo {
         source: moli_fetch::RedirectSource::Network,
         from_url: Url::parse("https://example.test/start").unwrap(),
         to_url: final_url.clone(),
@@ -1336,7 +1389,7 @@ fn cached_completed_body_emits_served_from_cache_before_response() {
 fn cached_completed_body_redirect_emits_cache_event_before_next_request() {
     let final_url = Url::parse("http://example.test/final").unwrap();
     let mut events = completed_events();
-    events.redirect_chain = vec![moli_core::page::NavigationRedirect {
+    events.redirect_chain = vec![RedirectInfo {
         source: moli_fetch::RedirectSource::Network,
         from_url: Url::parse("http://example.test/start").unwrap(),
         to_url: final_url.clone(),

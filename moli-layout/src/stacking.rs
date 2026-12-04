@@ -39,6 +39,9 @@ pub(crate) enum PaintOrderEvent {
         item: usize,
     },
     BoxOutline(LayoutBoxId),
+    /// The local group ends with its root's outline.
+    EndBoxGroup(LayoutBoxId),
+    Scrollbar(LayoutBoxId),
     PopStackingContext(LayoutBoxId),
 }
 
@@ -565,7 +568,7 @@ fn emit_entries<N>(
             PaintEntryKind::Group { root, flow } => {
                 push_background(root, events);
                 emit_flow(world, *flow, sequence, inline, events);
-                events.push(PaintOrderEvent::BoxOutline(root));
+                events.push(PaintOrderEvent::EndBoxGroup(root));
             }
             PaintEntryKind::Context(id) => emit_context(world, id, sequence, inline, events),
         }

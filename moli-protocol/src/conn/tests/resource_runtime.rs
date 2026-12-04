@@ -130,19 +130,23 @@ async fn buffered_navigation_for_inactive_session_retains_its_target_engine() {
         source_document_security: Default::default(),
     };
 
-    let outcome = conn
-        .prepare_synthetic_navigation_response(
+    let (load_inputs, head) = conn
+        .prepare_synthetic_navigation_head(
             Some(&token),
             &navigation,
             requested_url,
             200,
             vec![("content-type".to_owned(), b"text/html".to_vec())],
-            crate::conn::CapturedBody::from_string("<main>target</main>".to_owned()),
             None,
-            moli_fetch::NetworkObservationJournal::default(),
-            crate::domains::network::MainDocumentBodyProgressSource::default(),
         )
-        .expect("buffered target navigation should prepare")
+        .expect("buffered target navigation should prepare");
+    let outcome = conn
+        .prepare_synthetic_navigation_response(
+            &navigation,
+            load_inputs,
+            head,
+            crate::conn::CapturedBody::from_string("<main>target</main>".to_owned()),
+        )
         .run()
         .await
         .expect("buffered target navigation should load");
@@ -480,19 +484,28 @@ fn browser_context_quota_usage_excludes_web_storage() {
 
 #[test]
 fn navigation_load_inputs_own_cookie_request_and_response_reports() {
-    let conn = CdpConnection::new();
+    let mut conn = CdpConnection::new();
     let response_url = Url::parse("https://example.com/app/index.html").unwrap();
     let load_inputs = conn.navigation_load_inputs_for_session_owner(None);
 
-    let set_reports = load_inputs
-        .store_response_cookie_reports(
-            &response_url,
-            &[(
-                "set-cookie".to_owned(),
-                b"sid=load-input; Path=/app".to_vec(),
-            )],
-        )
+    let client = conn
+        .ensure_resource_request_client_for_navigation_load_inputs(&load_inputs)
         .unwrap();
+    let set_reports = crate::conn::runtime_load::apply_intercepted_navigation_response_effects(
+        &client,
+        &load_inputs,
+        &response_url,
+        "GET",
+        &response_url,
+        200,
+        &[(
+            "set-cookie".to_owned(),
+            b"sid=load-input; Path=/app".to_vec(),
+        )],
+        &[],
+        moli_fetch::InterceptedResponseKind::Fulfill,
+    )
+    .unwrap();
     assert_eq!(set_reports.len(), 1);
     assert!(set_reports[0].is_accepted());
 
@@ -2804,8 +2817,8 @@ async fn direct_network_enable_for_loaded_background_owner_starts_at_network_tai
         };
         assert_eq!(
             runtime_slot.emitted_subresource_record_count_for_session_for_test(None),
-            1,
-            "background Network.enable should not replay pre-enable subresource records"
+            3,
+            "background Network.enable must skip the retained start, response and body facts"
         );
         assert_eq!(
             runtime_slot.emitted_websocket_event_count_for_session_for_test(None),

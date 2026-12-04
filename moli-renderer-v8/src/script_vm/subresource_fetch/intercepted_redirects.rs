@@ -1,8 +1,4 @@
 use super::*;
-#[cfg(any(test, feature = "devtools"))]
-use crate::RendererSyntheticResponseBody;
-#[cfg(any(test, feature = "devtools"))]
-use moli_fetch::ResponseHead;
 use moli_fetch::{RedirectInfo, Request, RequestRedirectMode};
 
 pub(super) fn follow_intercepted_redirect(
@@ -95,50 +91,6 @@ pub(super) fn follow_intercepted_redirect(
 }
 
 impl ScriptVm {
-    #[cfg(any(test, feature = "devtools"))]
-    pub(in crate::script_vm::subresource_fetch) fn fulfill_intercepted_window_fetch(
-        &mut self,
-        pending: PendingSubresourceFetchState,
-        status: u16,
-        headers: Vec<(String, Vec<u8>)>,
-        body: RendererSyntheticResponseBody,
-    ) -> Result<AsyncSubresourceCommandExecution<()>> {
-        let request = super::pending_fetch::request_for_pending_subresource(
-            &pending,
-            &pending.info.url,
-            &pending.info.method,
-            pending.info.request_headers.clone(),
-            pending.info.request_body_bytes.clone(),
-        );
-        let head = ResponseHead {
-            final_url: request.url.clone(),
-            status,
-            status_text: None,
-            headers,
-            request_cookie_report: pending.info.request_cookie_report.clone(),
-            cookie_set_reports: Vec::new(),
-            redirected: !request.redirect_chain().is_empty(),
-            redirect_chain: request.redirect_chain().to_vec(),
-            from_cache: false,
-            cache_state: Default::default(),
-            negotiated_http_version: None,
-        };
-        let info = pending.info.clone();
-        let activity = self.resolve_pending_subresource_fetch_body(
-            pending,
-            info.url,
-            info.method,
-            info.request_headers,
-            info.request_body,
-            None,
-            false,
-            None,
-            None,
-            Ok(body.into_navigation_response(head)),
-        )?;
-        Ok(AsyncSubresourceCommandExecution::after_body((), activity))
-    }
-
     pub(super) fn continue_intercepted_window_redirect(
         &mut self,
         mut pending: PendingSubresourceFetchState,

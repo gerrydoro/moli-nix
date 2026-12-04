@@ -176,12 +176,7 @@ pub(super) fn record_xhr_response_success(
             request_body_text(&prepared.send_body),
             SubresourceResourceType::Xhr,
             response.request_cookie_report.clone(),
-            response
-                .redirect_chain
-                .clone()
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            response.redirect_chain.clone(),
             response.final_url.clone(),
             response.status,
             response.headers.clone(),
@@ -263,16 +258,16 @@ pub(super) fn spawn_network_xhr_fetch(
         host.append_live_turn_owner_action(controlled.prepare_initial_pause());
         runner.spawn(async move {
             use crate::network_host::controlled_resource::{
-                ControlledResourceStream, ControlledXhrCompletion,
+                ControlledResourceCompletion, ControlledResourceStream,
             };
             let completed = controlled
                 .run_with_stream(Some(ControlledResourceStream::new(completion_tx.clone())))
                 .await;
             let event = match completed {
-                ControlledXhrCompletion::Buffered(completed) => {
+                ControlledResourceCompletion::Buffered(completed) => {
                     crate::types::AsyncSubresourceFetchEvent::InterceptedXhrCompleted(completed)
                 }
-                ControlledXhrCompletion::Streamed {
+                ControlledResourceCompletion::Streamed {
                     internal_id,
                     body_source_id,
                     result,

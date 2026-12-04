@@ -4,7 +4,7 @@ use std::{collections::HashSet, fmt::Debug, hash::Hash};
 
 use super::{
     model::{
-        LayoutBoxModel, LayoutClipChainId, LayoutClipNode, LayoutCoordinateSpaceId,
+        FramePlacement, LayoutBoxModel, LayoutClipChainId, LayoutClipNode, LayoutCoordinateSpaceId,
         LayoutFragmentId, LayoutFragmentKind, LayoutOutputBoxId, LayoutPoint, LayoutQuad,
         LayoutRect, LayoutTransform2D,
     },
@@ -15,14 +15,14 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LayoutPaintedSurfaceHit<N> {
     Dom(LayoutHit<N>),
-    Control(crate::LayoutControlSurfaceHit<N>),
+    Control(crate::LayoutScrollbarHit<N>),
 }
 
 impl<N: Copy> LayoutPaintedSurfaceHit<N> {
     pub fn paint_order(self) -> u32 {
         match self {
             Self::Dom(hit) => hit.paint_order.unwrap_or(0),
-            Self::Control(hit) => hit.paint_order(),
+            Self::Control(hit) => hit.paint_order,
         }
     }
 }
@@ -53,28 +53,6 @@ pub struct LayoutHit<N> {
     pub paint_order: Option<u32>,
     pub local_point: LayoutPoint,
     pub is_text: bool,
-    /// The exact physical content box in the hit fragment's own coordinate
-    /// space.
-    ///
-    /// This rectangle has not been projected through CSS transforms.
-    /// Embedded-content consumers use it to enter the child frame
-    /// without reconstructing the iframe's used size from authored CSS.
-    pub local_content_box: Option<LayoutRect>,
-    /// Converts a point from this tree's viewport into the hit fragment's
-    /// coordinate space. This is retained on the short-lived hit result so
-    /// frame and native-scrollbar routing can compose the same inverse
-    /// transforms that produced `local_point`.
-    pub viewport_to_local: LayoutTransform2D,
-}
-
-impl<N> LayoutHit<N> {
-    /// Projects into the embedded viewport when this hit enters its content.
-    pub fn embedded_viewport_hit_transform(&self) -> Option<LayoutTransform2D> {
-        let content = self.local_content_box?;
-        content
-            .contains(self.local_point)
-            .then(|| super::tree::frame_viewport_transform(content, self.viewport_to_local))
-    }
 }
 
 /// Caret geometry resolved from the same text fragments and coordinate spaces
@@ -96,6 +74,18 @@ impl<N> FrozenLayoutTree<N>
 where
     N: Copy + Debug + Eq + Hash,
 {
+    /// Resolve the placement when the hit is inside the frame's content box.
+    pub fn frame_placement_for_hit(&self, frame: N, hit: LayoutHit<N>) -> Option<FramePlacement> {
+        let id = self.fragment_box_id(hit.fragment?)?;
+        let layout_box = self.boxes.get(id.index())?;
+        if layout_box.principal_source != Some(frame)
+            || !layout_box.geometry.content_box.contains(hit.local_point)
+        {
+            return None;
+        }
+        self.frame_placement(id)
+    }
+
     pub fn hit_test(
         &self,
         viewport_point: LayoutPoint,
@@ -165,39 +155,21 @@ where
         hits
     }
 
-    /// Returns the topmost painted UA control without comparing it to DOM
-    /// fragments. Input dispatch should normally use [`Self::painted_surface_hits`].
-    pub fn control_surface_hit_test(
-        &self,
-        viewport_point: LayoutPoint,
-    ) -> Option<crate::LayoutControlSurfaceHit<N>> {
-        self.control_surface_hits(viewport_point)
-            .into_iter()
-            .max_by_key(|hit| hit.paint_order())
-    }
-
-    /// Compatibility query for the topmost scrollbar among UA controls only.
-    ///
-    /// This does not resolve DOM occlusion. Input dispatch must use
-    /// [`Self::painted_surface_hits`] so a later-painted DOM fragment can win
-    /// over a scrollbar.
+    /// Returns the topmost scrollbar among controls. Mouse dispatch uses
+    /// [`Self::painted_surface_hits`] to account for occluding DOM fragments.
     pub fn scrollbar_hit_test(
         &self,
         viewport_point: LayoutPoint,
     ) -> Option<crate::LayoutScrollbarHit<N>> {
         self.control_surface_hits(viewport_point)
             .into_iter()
-            .filter_map(|hit| match hit {
-                crate::LayoutControlSurfaceHit::Scrollbar(hit) => Some(hit),
-                crate::LayoutControlSurfaceHit::ScrollbarCorner(_) => None,
-            })
             .max_by_key(|hit| hit.paint_order)
     }
 
     fn control_surface_hits(
         &self,
         viewport_point: LayoutPoint,
-    ) -> Vec<crate::LayoutControlSurfaceHit<N>> {
+    ) -> Vec<crate::LayoutScrollbarHit<N>> {
         let mut hits = Vec::new();
         for controls in &self.scrollbar_controls {
             let Some(paint_order) = controls.paint_order else {
@@ -211,7 +183,7 @@ where
                 continue;
             };
             let is_root = layout_box.id == self.root_box;
-            if !is_root && !self.point_passes_clip_chain(viewport_point, layout_box.clip_chain) {
+            if !self.point_passes_clip_chain(viewport_point, controls.clip_chain) {
                 continue;
             }
             let local_to_viewport = if is_root {
@@ -227,38 +199,22 @@ where
                 continue;
             };
             let local_point = viewport_to_local.map_point(viewport_point);
-            if let Some(rect) = controls.scrollbar_corner
-                && rect.contains(local_point)
-            {
-                hits.push(crate::LayoutControlSurfaceHit::ScrollbarCorner(
-                    crate::LayoutScrollbarCornerHit {
-                        source,
-                        rect,
-                        local_point,
-                        viewport_to_local,
-                        paint_order,
-                    },
-                ));
-                continue;
-            }
             for scrollbar in controls
                 .vertical_scrollbar
                 .iter()
                 .chain(controls.horizontal_scrollbar.as_ref())
             {
-                let Some(part) = scrollbar.part_at(local_point) else {
+                let Some(part) = scrollbar.part_at(local_point, controls.scrollbar_colors) else {
                     continue;
                 };
-                hits.push(crate::LayoutControlSurfaceHit::Scrollbar(
-                    crate::LayoutScrollbarHit {
-                        source,
-                        scrollbar: *scrollbar,
-                        part,
-                        local_point,
-                        viewport_to_local,
-                        paint_order,
-                    },
-                ));
+                hits.push(crate::LayoutScrollbarHit {
+                    source,
+                    scrollbar: *scrollbar,
+                    part,
+                    local_point,
+                    viewport_to_local,
+                    paint_order,
+                });
                 break;
             }
         }
@@ -485,22 +441,12 @@ where
         if !clips.passes(entry.clip_chain) {
             return None;
         }
-        let local_content_box = self
-            .fragment(entry.fragment)
-            .and_then(|fragment| self.fragment_box_model(fragment).map(|model| model.content))
-            .or_else(|| {
-                let box_id = self.fragment_box_id(entry.fragment)?;
-                let geometry = self.box_geometry(box_id)?;
-                Some(geometry.content_box)
-            });
         Some(LayoutHit {
             source: entry.source,
             fragment: Some(entry.fragment),
             paint_order: Some(entry.paint_order),
             local_point,
             is_text: entry.is_text,
-            local_content_box,
-            viewport_to_local: inverse,
         })
     }
 }

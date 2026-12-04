@@ -7,11 +7,14 @@ use style::{
     context::QuirksMode,
     device::{Device, servo::FontMetricsProvider},
     font_metrics::FontMetrics,
-    media_queries::MediaList,
+    media_queries::{MediaList, MediaQuery},
     parser::ParserContext,
     properties::{ComputedValues, style_structs::Font},
     servo::media_features::PointerCapabilities,
-    stylesheets::{CssRuleType, Origin, UrlExtraData},
+    shared_lock::SharedRwLockReadGuard,
+    stylesheets::{
+        CssRule, CssRuleType, CustomMediaCondition, CustomMediaRule, Origin, UrlExtraData,
+    },
     values::{
         computed::{
             CSSPixelLength, Length,
@@ -21,6 +24,65 @@ use style::{
     },
 };
 use style_traits::{CSSPixel, DevicePixel, ParsingMode, ToCss};
+
+pub enum CssCustomMediaQuery {
+    Boolean(bool),
+    MediaList(String),
+}
+
+impl CssCustomMediaQuery {
+    pub fn as_css_text(&self) -> &str {
+        match self {
+            Self::Boolean(true) => "true",
+            Self::Boolean(false) => "false",
+            Self::MediaList(text) => text,
+        }
+    }
+}
+
+pub struct CssCustomMediaRuleView {
+    pub name: String,
+    pub query: CssCustomMediaQuery,
+}
+
+impl CssCustomMediaRuleView {
+    pub fn from_rule(rule: &CustomMediaRule, guard: &SharedRwLockReadGuard<'_>) -> Self {
+        let query = match &rule.condition {
+            CustomMediaCondition::True => CssCustomMediaQuery::Boolean(true),
+            CustomMediaCondition::False => CssCustomMediaQuery::Boolean(false),
+            CustomMediaCondition::MediaList(list) => {
+                CssCustomMediaQuery::MediaList(list.read_with(guard).to_css_string())
+            }
+        };
+        Self {
+            name: rule.name.0.to_string(),
+            query,
+        }
+    }
+
+    pub fn from_css_text(css_text: &str) -> Option<Self> {
+        let sheet = style::moli_rule_tree::parse_stylesheet_rule_tree(css_text);
+        let guard = sheet.shared_lock.read();
+        let rules = sheet.contents.read_with(&guard).rules.read_with(&guard);
+        let [CssRule::CustomMedia(rule)] = rules.0.as_slice() else {
+            return None;
+        };
+        Some(Self::from_rule(rule, &guard))
+    }
+
+    pub fn css_text(&self) -> String {
+        let mut text = String::from("@custom-media ");
+        cssparser::serialize_identifier(&self.name, &mut text)
+            .expect("serializing a CSS identifier");
+        let query = self.query.as_css_text();
+        if !query.is_empty() {
+            text.push(' ');
+            text.push_str(query);
+        }
+        text.push(';');
+        text
+    }
+}
 
 pub fn normalize_media_query_list(media_text: &str) -> String {
     with_stylo_media_context(|context| parse_stylo_media_list(context, media_text).to_css_string())
@@ -103,20 +165,51 @@ pub fn media_query_list_items(media_text: &str) -> Vec<String> {
 
 pub fn append_media_query_list_medium(media_text: &str, medium: &str) -> Option<String> {
     with_stylo_media_context(|context| {
+        let query = parse_single_media_query(context, medium)?;
+        let serialized = query.to_css_string();
         let mut media_list = parse_stylo_media_list(context, media_text);
-        media_list
-            .append_medium(context, medium)
-            .then(|| media_list.to_css_string())
+        if media_list
+            .media_queries
+            .iter()
+            .any(|existing| existing.to_css_string() == serialized)
+        {
+            return None;
+        }
+        media_list.media_queries.push(query);
+        Some(media_list.to_css_string())
     })
 }
 
-pub fn delete_media_query_list_medium(media_text: &str, medium: &str) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct MediaQueryNotFound;
+
+pub fn delete_media_query_list_medium(
+    media_text: &str,
+    medium: &str,
+) -> Result<Option<String>, MediaQueryNotFound> {
     with_stylo_media_context(|context| {
+        let Some(query) = parse_single_media_query(context, medium) else {
+            return Ok(None);
+        };
+        let serialized = query.to_css_string();
         let mut media_list = parse_stylo_media_list(context, media_text);
+        let original_len = media_list.media_queries.len();
         media_list
-            .delete_medium(context, medium)
-            .then(|| media_list.to_css_string())
+            .media_queries
+            .retain(|existing| existing.to_css_string() != serialized);
+        if media_list.media_queries.len() == original_len {
+            return Err(MediaQueryNotFound);
+        }
+        Ok(Some(media_list.to_css_string()))
     })
+}
+
+fn parse_single_media_query(context: &mut ParserContext, medium: &str) -> Option<MediaQuery> {
+    let mut queries = parse_stylo_media_list(context, medium).media_queries;
+    if queries.len() != 1 {
+        return None;
+    }
+    queries.pop()
 }
 
 fn parse_stylo_media_list(context: &mut ParserContext, media_text: &str) -> MediaList {
@@ -196,7 +289,54 @@ impl FontMetricsProvider for MediaQueryFontMetricsProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::screen_media_query_matches;
+    use super::{
+        MediaQueryNotFound, append_media_query_list_medium, delete_media_query_list_medium,
+        screen_media_query_matches,
+    };
+
+    #[test]
+    fn append_medium_requires_one_query_and_preserves_duplicate_order() {
+        assert_eq!(
+            append_media_query_list_medium("print", "screen, print"),
+            None
+        );
+        assert_eq!(
+            append_media_query_list_medium("screen, print", "screen"),
+            None
+        );
+        assert_eq!(append_media_query_list_medium("screen, print", ""), None);
+        assert_eq!(
+            append_media_query_list_medium("screen", "print").as_deref(),
+            Some("screen, print"),
+        );
+        assert_eq!(
+            append_media_query_list_medium("", "screen and").as_deref(),
+            Some("not all"),
+        );
+    }
+
+    #[test]
+    fn delete_medium_distinguishes_an_unparsed_query_from_a_missing_query() {
+        assert_eq!(
+            delete_media_query_list_medium("screen, print", ""),
+            Ok(None)
+        );
+        assert_eq!(
+            delete_media_query_list_medium("screen, print", "screen, print"),
+            Ok(None),
+        );
+        assert_eq!(
+            delete_media_query_list_medium("screen", "print"),
+            Err(MediaQueryNotFound),
+        );
+        assert_eq!(
+            delete_media_query_list_medium(
+                "(min-width: 10px), print, (min-width: 10px)",
+                "(min-width:10px)",
+            ),
+            Ok(Some("print".to_owned())),
+        );
+    }
 
     #[test]
     fn media_queries_keep_document_viewport_screen_and_resolution_separate() {

@@ -15,8 +15,9 @@ use std::{
 use crate::{
     AnonymousInlineRunRole, ChildBoxPolicy, LayoutAnonymousReason, LayoutAnonymousStyleContext,
     LayoutBoxId, LayoutBoxKind, LayoutCapabilityDiagnostic, LayoutDisplay, LayoutElementCategory,
-    LayoutElementSemantics, LayoutError, LayoutPseudo, LayoutSource, LayoutSourceKind,
-    LayoutStyleResolver, LayoutWorld, ResolvedLayoutPseudoStyle, ResolvedLayoutStyle,
+    LayoutElementSemantics, LayoutError, LayoutFormControlKind, LayoutListboxScope, LayoutPseudo,
+    LayoutSource, LayoutSourceKind, LayoutStyleResolver, LayoutWorld, ResolvedLayoutPseudoStyle,
+    ResolvedLayoutStyle,
     form::form_control_context,
     replaced::ReplacedContext,
     style::LayoutOverflowMode,
@@ -24,9 +25,10 @@ use crate::{
     world::{ViewportDefiningBox, ViewportScrollPolicy},
 };
 
+mod listbox;
 mod retained;
 pub(crate) use retained::{
-    can_retain_root, refresh_positioned_scope, select_positioned_scope, update_layout_world,
+    can_retain_root, refresh_relayout_scope, select_relayout_scope, update_layout_world,
 };
 
 /// Constructs a complete pass-local CSS box tree from a borrowed source view.
@@ -160,10 +162,11 @@ where
         if !matches!(
             root_style.display(),
             LayoutDisplay::None | LayoutDisplay::Contents
-        ) && root_semantics
-            .category
-            .child_box_policy(root_semantics.is_replaced(), root_style.display())
-            != ChildBoxPolicy::None
+        ) && (root_semantics.is_select_listbox()
+            || root_semantics
+                .category
+                .child_box_policy(root_semantics.is_replaced(), root_style.display())
+                != ChildBoxPolicy::None)
         {
             self.populate_root(
                 &mut world,
@@ -212,8 +215,15 @@ where
     ) -> Result<(), LayoutError> {
         self.enter_source(source_node)?;
         let result = (|| {
+            if world.boxes[root_box]
+                .element_semantics
+                .as_ref()
+                .is_some_and(LayoutElementSemantics::is_select_listbox)
+            {
+                return self.build_listbox(world, root_box, source_node, style);
+            }
             let children =
-                self.build_element_child_stream(world, source_node, style, before, after)?;
+                self.build_element_child_stream(world, source_node, style, before, after, None)?;
             let _ = self.attach_children(world, root_box, source_node, style, children, false)?;
             Ok(())
         })();
@@ -255,7 +265,9 @@ where
                 world.map_source(source_node, id);
                 Ok(vec![id])
             }
-            LayoutSourceKind::Element => self.build_element(world, source_node, may_replace_leaf),
+            LayoutSourceKind::Element => {
+                self.build_element(world, source_node, may_replace_leaf, None)
+            }
         }
     }
 
@@ -289,12 +301,18 @@ where
         world: &mut LayoutWorld<S::NodeId>,
         source_node: S::NodeId,
         may_replace_leaf: bool,
+        listbox_scope: Option<LayoutListboxScope>,
     ) -> Result<Vec<LayoutBoxId>, LayoutError> {
         self.enter_source(source_node)?;
 
         let result = (|| {
             let semantics =
                 self.validated_element_semantics(source_node, self.source.node_kind(source_node))?;
+            if listbox_scope
+                .is_some_and(|scope| !scope.accepts(&semantics.namespace, &semantics.local_name))
+            {
+                return Ok(Vec::new());
+            }
             let Some(styles) = self.styles.element_styles(source_node)? else {
                 return Ok(Vec::new());
             };
@@ -302,6 +320,22 @@ where
             self.record_viewport_body_candidate(source_node, &semantics, &style);
             let metrics = self.source.replaced_metrics(source_node);
             style.apply_principal_box_semantics(&semantics);
+            if listbox_scope.is_some()
+                && matches!(
+                    semantics.category,
+                    LayoutElementCategory::Generic
+                        | LayoutElementCategory::FormControl(
+                            crate::LayoutFormControlKind::OptionGroup
+                        )
+                )
+                && matches!(
+                    style.display(),
+                    LayoutDisplay::Block | LayoutDisplay::FlowRoot
+                )
+                && !style.uses_horizontal_writing_mode()
+            {
+                style.set_vertical_listbox_column(false);
+            }
 
             if semantics.is_hidden_input()
                 || (style.display() == LayoutDisplay::Contents
@@ -310,11 +344,19 @@ where
                 return Ok(Vec::new());
             }
 
+            let listbox_children = listbox_scope
+                .map(|scope| (scope.descendants(semantics.category), semantics.category));
             match style.display() {
                 LayoutDisplay::None => Ok(Vec::new()),
                 LayoutDisplay::Contents => {
-                    let children =
-                        self.build_element_child_stream(world, source_node, &style, before, after)?;
+                    let children = self.build_element_child_stream(
+                        world,
+                        source_node,
+                        &style,
+                        before,
+                        after,
+                        listbox_children,
+                    )?;
                     world.map_display_contents_source(source_node, &children);
                     Ok(children)
                 }
@@ -342,6 +384,10 @@ where
                     }
                     world.map_source(source_node, id);
 
+                    if semantics.is_select_listbox() {
+                        self.build_listbox(world, id, source_node, &style)?;
+                        return Ok(vec![id]);
+                    }
                     if semantics
                         .category
                         .child_box_policy(semantics.is_replaced(), style.display())
@@ -350,8 +396,14 @@ where
                         return Ok(vec![id]);
                     }
 
-                    let children =
-                        self.build_element_child_stream(world, source_node, &style, before, after)?;
+                    let children = self.build_element_child_stream(
+                        world,
+                        source_node,
+                        &style,
+                        before,
+                        after,
+                        listbox_children,
+                    )?;
                     self.attach_children(world, id, source_node, &style, children, true)
                 }
             }
@@ -418,9 +470,7 @@ where
             defining_box,
             overflow.map(LayoutOverflowMode::for_viewport),
             root_style.viewport_scrollbar_width(),
-            root_style.viewport_scrollbar_gutter(),
             root_style.scrollbar_colors(),
-            root_style.uses_horizontal_writing_mode(),
             self.source.disables_viewport_user_scrolling(),
         );
     }
@@ -431,9 +481,12 @@ where
         source_label: String,
         semantics: LayoutElementSemantics,
         kind: LayoutBoxKind,
-        style: ResolvedLayoutStyle,
+        mut style: ResolvedLayoutStyle,
         metrics: Option<crate::ReplacedMetrics>,
     ) -> crate::LayoutBox<S::NodeId> {
+        if semantics.is_select_listbox() {
+            style.set_listbox_scrollport();
+        }
         let replaced_context = build_replaced_context(&semantics, metrics, &style);
         let mut layout_box = LayoutWorld::new_box(
             Some(source_node),
@@ -484,16 +537,39 @@ where
         style: &ResolvedLayoutStyle,
         before: Option<ResolvedLayoutPseudoStyle>,
         after: Option<ResolvedLayoutPseudoStyle>,
+        listbox_children: Option<(LayoutListboxScope, LayoutElementCategory)>,
     ) -> Result<Vec<LayoutBoxId>, LayoutError> {
         let mut children = Vec::new();
-        if style.display().is_list_item() {
-            children.extend(self.build_list_marker(world, source_node, None)?);
+        if let Some((_, category)) = listbox_children {
+            match category {
+                LayoutElementCategory::FormControl(LayoutFormControlKind::Option) => {
+                    return Ok(self.build_listbox_text(world, source_node, style));
+                }
+                LayoutElementCategory::FormControl(LayoutFormControlKind::OptionGroup) => {
+                    children.push(self.build_optgroup_heading(world, source_node, style)?);
+                }
+                _ => {}
+            }
+        } else {
+            if style.display().is_list_item() {
+                children.extend(self.build_list_marker(world, source_node, None)?);
+            }
+            children.extend(self.build_pseudo(world, source_node, LayoutPseudo::Before, before)?);
         }
-        children.extend(self.build_pseudo(world, source_node, LayoutPseudo::Before, before)?);
         for child in self.checked_flat_children(source_node)? {
-            children.extend(self.build_source_node(world, child, style, false)?);
+            if let Some((scope, _)) = listbox_children {
+                // Native listbox contents use element children and generated
+                // labels. Font discovery traverses the same element stream.
+                if self.source.node_kind(child) == LayoutSourceKind::Element {
+                    children.extend(self.build_element(world, child, false, Some(scope))?);
+                }
+            } else {
+                children.extend(self.build_source_node(world, child, style, false)?);
+            }
         }
-        children.extend(self.build_pseudo(world, source_node, LayoutPseudo::After, after)?);
+        if listbox_children.is_none() {
+            children.extend(self.build_pseudo(world, source_node, LayoutPseudo::After, after)?);
+        }
         Ok(children)
     }
 
@@ -1358,15 +1434,11 @@ fn build_replaced_context(
     metrics: Option<crate::ReplacedMetrics>,
     style: &ResolvedLayoutStyle,
 ) -> Option<ReplacedContext> {
-    if !semantics.is_replaced() {
+    // Listbox natural dimensions are measured from its internal layout tree.
+    if !semantics.is_replaced() || semantics.is_select_listbox() {
         return None;
     }
-    if matches!(
-        semantics.category,
-        crate::LayoutElementCategory::FormControl(crate::LayoutFormControlKind::Input(
-            crate::LayoutInputControlKind::Image
-        ))
-    ) {
+    if semantics.is_image_input() {
         return Some(ReplacedContext::for_element(
             crate::LayoutReplacedKind::Image,
             metrics,
@@ -1385,6 +1457,14 @@ fn principal_kind(
 ) -> LayoutBoxKind {
     match semantics.category {
         LayoutElementCategory::LineBreak => return LayoutBoxKind::LineBreak,
+        // The table solver groups boxes by kind. The element category still
+        // identifies the option or group for native label and sizing rules.
+        LayoutElementCategory::FormControl(
+            LayoutFormControlKind::Option | LayoutFormControlKind::OptionGroup,
+        ) if matches!(
+            style.display(),
+            LayoutDisplay::TableCell | LayoutDisplay::TableCaption
+        ) => {}
         LayoutElementCategory::FormControl(_) => return LayoutBoxKind::FormControl,
         LayoutElementCategory::Generic
         | LayoutElementCategory::Table(_)

@@ -20,8 +20,8 @@ use super::events::{
 };
 use super::output_queue::{
     PendingNetworkBacklogDeliveryItem, PendingNetworkBacklogDeliverySnapshot,
-    TargetNetworkBacklogPreparedDelivery, TargetSubresourceBodyNetworkDeliveryOutput,
-    TargetSubresourceCompleteNetworkDeliveryOutput, TargetSubresourceDataNetworkDeliveryOutput,
+    TargetSubresourceBodyNetworkDeliveryOutput, TargetSubresourceCompleteNetworkDeliveryOutput,
+    TargetSubresourceDataNetworkDeliveryOutput,
     TargetSubresourceEventSourceMessageNetworkDeliveryOutput, TargetSubresourceMetadataOutcome,
     TargetSubresourceNetworkDeliveryOutput, TargetSubresourceRequestExtraInfoNetworkDeliveryOutput,
     TargetSubresourceRequestNetworkDeliveryOutput, TargetSubresourceRequestOutput,
@@ -725,10 +725,13 @@ fn emit_staged_subresource_body_finished(
 ) -> bool {
     let initial_output_len = out.len();
     let request_id = delivery_output.request_id();
-    if let Some(runtime_slot) = conn.runtime_session_owner_slot_mut_for_owner(owner) {
-        runtime_slot.clear_fetch_pause_announced_request_id(request_id);
-    }
-    if event_session_ids.is_empty() {
+    let Some(runtime_slot) = conn.runtime_session_owner_slot_mut_for_owner(owner) else {
+        return false;
+    };
+    runtime_slot.clear_fetch_pause_announced_request_id(request_id);
+    if event_session_ids.is_empty()
+        || !runtime_slot.claim_completed_subresource_request_id(request_id)
+    {
         return false;
     }
     let output = delivery_output.output();
@@ -860,40 +863,33 @@ pub(crate) fn emit_pending_network_backlog_activity_background_events(
     );
 }
 
-/// Projects the exact delivery token frozen synchronously after one renderer
-/// Network fact was ingested.
-///
-/// This path intentionally cannot discover records from the target backlog:
-/// the token already owns its concrete entries and cursor advances. That keeps
-/// live CDP delivery separate from `Network.enable` (which starts at the
-/// current tail) and from durable `Log.enable` replay.
+/// Projects the concrete snapshots prepared by the source Document's queue.
+/// The exact source is authorized at ingress. A retired queue's facts must not
+/// be validated against a successor Document's unrelated backlog generation.
 pub(crate) fn emit_prepared_renderer_network_live_background_events(
     conn: &mut CdpConnection,
     out: &mut Vec<BackgroundProtocolEvent>,
     owner: &CommandOwnerScope,
-    prepared: &mut TargetNetworkBacklogPreparedDelivery,
+    prepared: &mut Vec<PendingNetworkBacklogDeliverySnapshot>,
 ) {
-    let Some((frame_id, snapshot)) = (|| {
-        let frame_id = if conn.owner_has_worker_resource_target(owner) {
-            String::new()
-        } else {
-            conn.target_owner_identity_for_owner(owner)?.1?
-        };
-        let snapshot = conn
-            .runtime_session_owner_slot_mut_for_owner(owner)?
-            .pending_network_backlog_delivery_snapshot_from_backlog(prepared)?;
-        Some((frame_id, snapshot))
-    })() else {
+    let Some(frame_id) = (if conn.owner_has_worker_resource_target(owner) {
+        Some(String::new())
+    } else {
+        conn.target_owner_identity_for_owner(owner)
+            .and_then(|identity| identity.1)
+    }) else {
         return;
     };
-    emit_network_delivery_snapshot(
-        conn,
-        out,
-        owner,
-        &frame_id,
-        monotonic_timestamp_seconds(),
-        snapshot,
-    );
+    for snapshot in std::mem::take(prepared) {
+        emit_network_delivery_snapshot(
+            conn,
+            out,
+            owner,
+            &frame_id,
+            monotonic_timestamp_seconds(),
+            snapshot,
+        );
+    }
 }
 
 fn emit_network_delivery_snapshot(
@@ -1236,6 +1232,114 @@ mod tests {
             .expect("successful XHR should emit loadingFinished")
     }
 
+    #[test]
+    fn replayed_staged_and_complete_terminals_share_request_completion() {
+        for staged_first in [false, true] {
+            let handle = SubresourceNetworkRequestHandle::new(1);
+            let document_url = Url::parse("https://example.test/").unwrap();
+            let request_url = document_url.join("script.js").unwrap();
+            let request = SubresourceRequestSnapshot::new(
+                handle,
+                None,
+                document_url.clone(),
+                request_url.clone(),
+                "GET".to_owned(),
+                Vec::new().into(),
+                None,
+                SubresourceResourceType::Script,
+                SubresourceRequestInitiatorType::Parser,
+                None,
+            );
+            let staged = vec![
+                ScriptNetworkOutputItem::SubresourceRequestStarted(Box::new(request)),
+                ScriptNetworkOutputItem::SubresourceBodyFinished(Box::new(
+                    SubresourceBodyFinished::failed(handle, "net::ERR_ABORTED".to_owned()),
+                )),
+            ];
+            let complete = vec![ScriptNetworkOutputItem::SubresourceNetworkRecord(Box::new(
+                SubresourceNetworkRecord::failure(
+                    None,
+                    document_url,
+                    request_url,
+                    "GET".to_owned(),
+                    Vec::new().into(),
+                    None,
+                    SubresourceResourceType::Script,
+                    "net::ERR_FAILED".to_owned(),
+                )
+                .with_request_handle(handle),
+            ))];
+            let variants = if staged_first {
+                [staged, complete]
+            } else {
+                [complete, staged]
+            };
+            let mut conn = CdpConnection::new();
+            conn.install_default_browser_target();
+            let owner = CommandOwnerScope::capture(&conn, None);
+            let mut events = Vec::new();
+            for items in variants {
+                let mut queue = TargetNetworkOutputQueue::default();
+                for item in items {
+                    queue.append_renderer_output_item_for_loader(&item, "LOADER-1");
+                }
+                let activity = PendingSubresourceNetworkActivity::from_sessions(vec![
+                    PendingSubresourceNetworkActivitySession::new(None, 0),
+                    PendingSubresourceNetworkActivitySession::new(Some("SID-2".to_owned()), 0),
+                ]);
+                let mut prepared = queue.backlog_prepared_delivery_for_activity(
+                    activity,
+                    None,
+                    &mut FixedRequestId,
+                );
+                let snapshot = queue
+                    .pending_network_backlog_delivery_snapshot_from_backlog(&mut prepared)
+                    .unwrap();
+                for _ in 0..2 {
+                    emit_network_delivery_snapshot(
+                        &mut conn,
+                        &mut events,
+                        &owner,
+                        "FRAME-1",
+                        1.0,
+                        snapshot.clone(),
+                    );
+                }
+            }
+            let terminals: Vec<_> = events
+                .into_iter()
+                .filter(|event| {
+                    matches!(
+                        event.protocol_method(),
+                        Some("Network.loadingFinished" | "Network.loadingFailed")
+                    )
+                })
+                .map(|event| event.into_parts().0)
+                .collect();
+            assert_eq!(
+                terminals.len(),
+                2,
+                "staged_first={staged_first}: {terminals:?}"
+            );
+            for session_id in [None, Some("SID-2")] {
+                let terminal = terminals
+                    .iter()
+                    .filter(|message| message["sessionId"].as_str() == session_id)
+                    .collect::<Vec<_>>();
+                assert_eq!(terminal.len(), 1);
+                assert_eq!(terminal[0]["params"]["requestId"], "REQ-XHR");
+                assert_eq!(
+                    terminal[0]["params"]["errorText"],
+                    if staged_first {
+                        "net::ERR_ABORTED"
+                    } else {
+                        "net::ERR_FAILED"
+                    }
+                );
+            }
+        }
+    }
+
     fn assert_xhr_terminal_retains_internal_resource_type(items: Vec<ScriptNetworkOutputItem>) {
         let terminal = emitted_terminal_for(items);
         assert_eq!(
@@ -1312,7 +1416,7 @@ mod tests {
                             negotiated_http_version: None,
                         })
                         .unwrap();
-                    dispatched.redirect_chain().last().unwrap().clone().into()
+                    dispatched.redirect_chain().last().unwrap().clone()
                 })
                 .collect::<Vec<NavigationRedirect>>();
             let complete = SubresourceNetworkRecord::success_with_body(
@@ -1632,7 +1736,7 @@ mod tests {
                 };
                 from_url = to_url;
                 dispatched.follow_redirect(redirect).unwrap();
-                dispatched.redirect_chain().last().unwrap().clone().into()
+                dispatched.redirect_chain().last().unwrap().clone()
             })
             .collect();
         let handle = SubresourceNetworkRequestHandle::new(1);

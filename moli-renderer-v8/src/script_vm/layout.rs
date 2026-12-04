@@ -355,7 +355,7 @@ impl ScriptVm {
         self.with_fresh_layout_pass_in_environment(request, publication, None, consume)
     }
 
-    pub(super) fn with_fresh_layout_pass_in_environment<T>(
+    pub(crate) fn with_fresh_layout_pass_in_environment<T>(
         &mut self,
         request: moli_layout::LayoutPassRequest,
         publication: LayoutPublicationRequest,
@@ -420,6 +420,19 @@ impl ScriptVm {
             self.queue_post_layout_observable_work(document);
         }
         result
+    }
+
+    pub(crate) fn print_page_style(
+        &self,
+        viewport: moli_layout::LayoutViewport,
+        environment: Option<crate::style_engine::StyloStyleEnvironment>,
+        margins: [f32; 4],
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let host = self._context_host.borrow();
+        let document = host.document_handle();
+        let mut observation =
+            crate::layout_renderer::layout_style_read_scope(&host, document, viewport, environment);
+        observation.with_resolution_pass(document, |pass| pass.print_page_style(margins))
     }
 
     fn queue_post_layout_observable_work(&mut self, document: DomHandle) {
@@ -900,16 +913,29 @@ impl ScriptVm {
 
     #[cfg(feature = "devtools")]
     pub(crate) fn compose_layout_quads_to_top(
-        &mut self,
+        &self,
         mut document: DomHandle,
         quads: &mut [moli_layout::LayoutQuad],
     ) -> Result<(), moli_layout::LayoutError> {
-        for _ in 0..16 {
-            let frame_context = {
-                let host = self._context_host.borrow();
-                if document == host.document_handle() {
-                    return Ok(());
+        use moli_layout::{FramePlacement, LayoutTransform2D};
+
+        let host = self._context_host.borrow();
+        let mut to_top = LayoutTransform2D::IDENTITY;
+        for _ in 0..32 {
+            if document == host.document_handle() {
+                if to_top != LayoutTransform2D::IDENTITY {
+                    for quad in quads.iter_mut() {
+                        quad.points = quad.points.map(|point| to_top.map_point(point));
+                    }
                 }
+                return Ok(());
+            }
+            let (parent, placement) = if host.layout_policy().uses_real_layout() {
+                let (_, parent, placement) = host
+                    .published_frame_placement(document)
+                    .ok_or(moli_layout::LayoutError::NoLayoutSnapshot)?;
+                (parent, placement)
+            } else {
                 let Some(frame) = host.child_browsing_context_host_for_document_handle(document)
                 else {
                     return Err(moli_layout::LayoutError::source_contract(
@@ -923,33 +949,29 @@ impl ScriptVm {
                         "frame owner has no parent document",
                     ));
                 };
-                (
-                    frame,
+                let answer = crate::native_bridge::element::observable_geometry_query(
+                    &host,
                     parent_document,
-                    host.layout_viewport_for_document(document),
+                    &moli_layout::LayoutQuery::BoxModel { source: frame },
+                )?;
+                let moli_layout::LayoutQueryAnswer::BoxModel(Some(frame_model)) = answer else {
+                    return Err(moli_layout::LayoutError::source_contract(
+                        "frame geometry composition",
+                        "frame owner has no content-box geometry",
+                    ));
+                };
+                let placement = FramePlacement::from_content_origin(
+                    frame_model.content.points[0],
+                    LayoutTransform2D::IDENTITY,
                 )
+                .ok_or(moli_layout::LayoutError::NoLayoutSnapshot)?;
+                (parent_document, placement)
             };
-            let (frame, parent_document, child_viewport) = frame_context;
-            let answer = self.observable_geometry_query_for_document(
-                parent_document,
-                &moli_layout::LayoutQuery::BoxModel { source: frame },
-            )?;
-            let moli_layout::LayoutQueryAnswer::BoxModel(Some(frame_model)) = answer else {
-                return Err(moli_layout::LayoutError::source_contract(
-                    "frame geometry composition",
-                    "frame owner has no content-box geometry",
-                ));
-            };
-            for quad in quads.iter_mut() {
-                for point in &mut quad.points {
-                    *point = map_child_viewport_point_to_parent_content(
-                        *point,
-                        child_viewport,
-                        frame_model.content,
-                    );
-                }
+            to_top = placement.child_to_parent().concatenate(to_top);
+            if !to_top.is_finite() {
+                return Err(moli_layout::LayoutError::NoLayoutSnapshot);
             }
-            document = parent_document;
+            document = parent;
         }
         Err(moli_layout::LayoutError::source_contract(
             "frame geometry composition",

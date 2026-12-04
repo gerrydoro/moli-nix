@@ -15,16 +15,20 @@ mod source_view;
 pub(crate) use source_view::native_replaced_image;
 pub(crate) use source_view::native_scroll_offset;
 mod style_resolver;
-#[cfg(test)]
+pub(crate) use style_resolver::layout_style_read_scope;
 mod working_sets;
 #[cfg(test)]
 pub(crate) use working_sets::NativeLayoutWorkingSetMetrics;
+pub(crate) use working_sets::{
+    DocumentLayout, DocumentLayoutRevisions, PublishedDocumentLayout, ScreenLayoutEnvironment,
+};
 
 use std::{cell::RefCell, collections::HashMap};
 
 use moli_layout::{
-    DocumentLayoutServices, EmbeddedFrameRenderer, LayoutPassRequest, LayoutPassResult,
-    LayoutViewport, RetainedLayoutWorld, finish_measured_layout_pass, measure_prepared_layout_pass,
+    DocumentLayoutServices, EmbeddedFrameRenderer, FrozenLayoutTree, LayoutError,
+    LayoutPassRequest, LayoutPassResult, LayoutTreeRetentionMetrics, LayoutViewport,
+    RetainedLayoutWorld, finish_measured_layout_pass, measure_prepared_layout_pass,
     prepare_layout_pass_reusing,
 };
 use moli_page_types::ViewportSurface;
@@ -52,6 +56,7 @@ pub(crate) fn layout_viewport_for_surface(surface: ViewportSurface) -> LayoutVie
 pub(crate) struct LayoutPassFeedback<'a> {
     host: &'a PageScriptHost,
     previous: HashMap<DomHandle, QueryContainerSizes>,
+    pub(crate) embedded: HashMap<DomHandle, PublishedDocumentLayout>,
     screen: Option<ScreenLayoutFeedback>,
 }
 
@@ -63,6 +68,44 @@ pub(crate) struct ScreenLayoutFeedback {
 }
 
 impl LayoutPassFeedback<'_> {
+    pub(crate) fn screen_update(host: &PageScriptHost) -> LayoutPassFeedback<'_> {
+        LayoutPassFeedback {
+            host,
+            previous: HashMap::new(),
+            embedded: HashMap::new(),
+            screen: Some(ScreenLayoutFeedback::default()),
+        }
+    }
+
+    pub(crate) fn validate_geometry(
+        &mut self,
+        tree: &mut FrozenLayoutTree<DomHandle>,
+    ) -> Result<(), LayoutError> {
+        let metrics = |tree: &FrozenLayoutTree<_>,
+                       embedded: &HashMap<_, PublishedDocumentLayout>| {
+            embedded
+                .values()
+                .fold(tree.retention_metrics(), |total, member| {
+                    total.combined(member.retention)
+                })
+        };
+        let mut total: LayoutTreeRetentionMetrics = metrics(tree, &self.embedded);
+        if total.estimated_geometry_bytes > moli_layout::MAX_RETAINED_LAYOUT_TREE_BYTES
+            && total.box_count <= moli_layout::MAX_RETAINED_LAYOUT_BOXES
+            && total.fragment_count <= moli_layout::MAX_RETAINED_LAYOUT_FRAGMENTS
+        {
+            tree.materialize_frozen_svg_geometry(&mut inline_svg::decode_geometry);
+            for member in self.embedded.values_mut() {
+                member
+                    .tree
+                    .materialize_frozen_svg_geometry(&mut inline_svg::decode_geometry);
+                member.retention = member.tree.retention_metrics();
+            }
+            total = metrics(tree, &self.embedded);
+        }
+        total.validate()
+    }
+
     pub(crate) fn commit(mut self) -> ScreenLayoutFeedback {
         self.previous.clear();
         self.screen.take().unwrap_or_default()
@@ -89,7 +132,7 @@ pub(crate) fn build_native_layout_pass<'a>(
     runtime: &'a PageScriptHost,
     root: DomHandle,
     services: &mut DocumentLayoutServices,
-    embedded_document_services: &mut HashMap<DomHandle, DocumentLayoutServices>,
+    embedded_document_services: &mut HashMap<DomHandle, DocumentLayout>,
     request: LayoutPassRequest,
     environment_override: Option<crate::style_engine::StyloStyleEnvironment>,
     inputs: LayoutInputRetention,
@@ -98,12 +141,13 @@ pub(crate) fn build_native_layout_pass<'a>(
     let mut feedback = LayoutPassFeedback {
         host: runtime,
         previous: HashMap::new(),
+        embedded: HashMap::new(),
         screen: (inputs == LayoutInputRetention::Realtime).then(ScreenLayoutFeedback::default),
     };
     let css_images = request
         .requests_paint()
         .then(|| runtime.css_image_paint_snapshot());
-    let pass = build_native_layout_pass_recursive(
+    let pass = build_page_document_layout(
         runtime,
         root,
         services,
@@ -112,27 +156,56 @@ pub(crate) fn build_native_layout_pass<'a>(
         css_images.as_ref(),
         environment_override,
         &mut Vec::new(),
-        &mut feedback.previous,
-        &mut feedback.screen,
+        &mut feedback,
         inputs == LayoutInputRetention::Frozen,
         retained,
     )?;
     Ok((pass, feedback))
 }
 
-fn build_native_layout_pass_recursive(
-    runtime: &PageScriptHost,
+/// Solve a single screen Document. The resulting iframe placements tell the
+/// page coordinator which child Documents should receive their own pass.
+pub(crate) fn build_screen_document_layout<'host>(
+    runtime: &'host PageScriptHost,
     root: DomHandle,
     services: &mut DocumentLayoutServices,
-    embedded_document_services: &mut HashMap<DomHandle, DocumentLayoutServices>,
+    request: LayoutPassRequest,
+    feedback: &mut LayoutPassFeedback<'host>,
+    retained: Option<Box<RetainedLayoutWorld<DomHandle>>>,
+) -> Result<LayoutPassResult<DomHandle>, LayoutError> {
+    build_document_layout_pass(
+        runtime,
+        root,
+        services,
+        request,
+        None,
+        None,
+        feedback,
+        false,
+        retained,
+        |_, _, _, _| Ok(None),
+    )
+}
+
+fn build_document_layout_pass<'host>(
+    runtime: &'host PageScriptHost,
+    root: DomHandle,
+    services: &mut DocumentLayoutServices,
     request: LayoutPassRequest,
     css_images: Option<&CssImagePaintSnapshot>,
     environment_override: Option<crate::style_engine::StyloStyleEnvironment>,
-    document_stack: &mut Vec<DomHandle>,
-    original_container_sizes: &mut HashMap<DomHandle, QueryContainerSizes>,
-    screen: &mut Option<ScreenLayoutFeedback>,
+    feedback: &mut LayoutPassFeedback<'host>,
     freeze_svg_inputs: bool,
     mut retained: Option<Box<RetainedLayoutWorld<DomHandle>>>,
+    render_frame: impl FnMut(
+        &mut LayoutPassFeedback<'host>,
+        DomHandle,
+        LayoutViewport,
+        Option<moli_layout::EmbeddedFramePaintRequest>,
+    ) -> Result<
+        Option<moli_layout::EmbeddedFrameSnapshot<DomHandle>>,
+        LayoutError,
+    >,
 ) -> Result<LayoutPassResult<DomHandle>, moli_layout::LayoutError> {
     let profile_started = moli_trace::cpu_profile_enabled().then(std::time::Instant::now);
     let document = runtime
@@ -142,7 +215,6 @@ fn build_native_layout_pass_recursive(
     let request = request.with_environment(moli_layout::LayoutEnvironment {
         scrollbars_hidden: runtime.scrollbars_hidden(),
     });
-    document_stack.push(document);
     let source = source_view::NativeLayoutSourceView::with_paint_resources(
         runtime,
         root,
@@ -157,11 +229,8 @@ fn build_native_layout_pass_recursive(
     );
     let source_ready = profile_started.map(|_| std::time::Instant::now());
     let mut styles_ready = None;
-    let collect_screen_styles = screen.is_some();
+    let collect_screen_styles = feedback.screen.is_some();
     let mut document_coverage = collect_screen_styles.then(ScreenStyleCoverage::default);
-    let mut retained_frames = retained
-        .as_deref_mut()
-        .map_or_else(HashMap::new, RetainedLayoutWorld::take_embedded_layouts);
     let result = (|| {
         let mut prepare = || {
             style_resolver::with_layout_styles(
@@ -193,27 +262,10 @@ fn build_native_layout_pass_recursive(
             )
         };
         let prepared = prepare()?;
-        let mut frames = NativeEmbeddedFrameRenderer {
-            runtime,
-            reason: request.reason,
-            css_images,
-            environment_override,
-            frame_coverage: request.frame_coverage(),
-            retain_scroll_projection: request.retains_scroll_projection(),
-            retain_screen_paint: request.retains_screen_paint(),
-            retain_published_paint: request.retains_published_paint(),
-            freeze_svg_inputs,
-            retain_layout_world: request.retains_layout_world(),
-            retained_frames: &mut retained_frames,
-            document_stack,
-            embedded_document_services,
-            original_container_sizes,
-            screen,
-        };
         let finish = |services: &mut DocumentLayoutServices| {
             let mut measured = measure_prepared_layout_pass(prepared, services)?;
-            let mut feedback = ContainerQueryFeedback::default();
-            let mut previous_scrollbars = None;
+            let mut container_feedback = ContainerQueryFeedback::default();
+            let mut first_swap = true;
             loop {
                 let sizes: QueryContainerSizes = measured
                     .query_container_sizes()
@@ -230,22 +282,13 @@ fn build_native_layout_pass_recursive(
                 let Some(previous) = runtime.replace_layout_container_sizes(document, sizes) else {
                     break;
                 };
-                let froze_scrollbars = match previous_scrollbars.take() {
-                    Some(scrollbars) => feedback.observe(previous, scrollbars)?,
-                    None => {
-                        frames
-                            .original_container_sizes
-                            .entry(document)
-                            .or_insert(previous);
-                        false
-                    }
-                };
-                // The size table returned on the next swap describes this
-                // measurement. Start a fresh checkpoint after changing gutters.
-                previous_scrollbars = (!froze_scrollbars).then(|| measured.auto_scrollbars());
-                feedback.reserve_rebuild(measured.box_count())?;
-                measured =
-                    measured.remeasure(services, &feedback.frozen_scrollbars, &mut prepare)?;
+                if std::mem::take(&mut first_swap) {
+                    feedback.previous.entry(document).or_insert(previous);
+                } else {
+                    container_feedback.observe(previous)?;
+                }
+                container_feedback.reserve_rebuild(measured.box_count())?;
+                measured = measured.remeasure(services, &mut prepare)?;
             }
             let freeze_input = |node, style: &moli_layout::ResolvedLayoutStyle, size| {
                 source.svg_input(node, style, size)
@@ -282,7 +325,10 @@ fn build_native_layout_pass_recursive(
             let mut pass = finish_measured_layout_pass(
                 measured,
                 &source,
-                &mut frames,
+                &mut FrameRenderer {
+                    feedback,
+                    render_frame,
+                },
                 moli_layout::InlineSvgConsumers {
                     freeze: freeze_svg_inputs.then_some(&freeze_input),
                     paint: Some(&svg_image),
@@ -316,7 +362,7 @@ fn build_native_layout_pass_recursive(
         }
     })();
     if let (Ok(pass), Some(screen), Some(document_coverage)) =
-        (&result, screen.as_mut(), document_coverage)
+        (&result, feedback.screen.as_mut(), document_coverage)
     {
         screen.documents.insert(document, document_coverage);
         #[cfg(test)]
@@ -346,125 +392,153 @@ fn build_native_layout_pass_recursive(
             success = result.is_ok(),
         );
     }
-    document_stack.pop();
     result
 }
 
-struct NativeEmbeddedFrameRenderer<'a> {
-    runtime: &'a PageScriptHost,
-    reason: moli_layout::LayoutFlushReason,
-    css_images: Option<&'a CssImagePaintSnapshot>,
-    environment_override: Option<crate::style_engine::StyloStyleEnvironment>,
-    frame_coverage: moli_layout::LayoutFrameCoverage,
-    retain_scroll_projection: bool,
-    retain_screen_paint: bool,
-    retain_published_paint: bool,
-    freeze_svg_inputs: bool,
-    retain_layout_world: bool,
-    retained_frames: &'a mut HashMap<
-        DomHandle,
-        (
-            moli_layout::LayoutBoxId,
-            Box<RetainedLayoutWorld<DomHandle>>,
-        ),
-    >,
-    document_stack: &'a mut Vec<DomHandle>,
-    embedded_document_services: &'a mut HashMap<DomHandle, DocumentLayoutServices>,
-    original_container_sizes: &'a mut HashMap<DomHandle, QueryContainerSizes>,
-    screen: &'a mut Option<ScreenLayoutFeedback>,
+struct FrameRenderer<'a, 'host, F> {
+    feedback: &'a mut LayoutPassFeedback<'host>,
+    render_frame: F,
 }
 
-impl EmbeddedFrameRenderer<DomHandle> for NativeEmbeddedFrameRenderer<'_> {
+impl<'host, F> EmbeddedFrameRenderer<DomHandle> for FrameRenderer<'_, 'host, F>
+where
+    F: FnMut(
+        &mut LayoutPassFeedback<'host>,
+        DomHandle,
+        LayoutViewport,
+        Option<moli_layout::EmbeddedFramePaintRequest>,
+    ) -> Result<Option<moli_layout::EmbeddedFrameSnapshot<DomHandle>>, LayoutError>,
+{
     fn render_embedded_frame(
         &mut self,
         frame: DomHandle,
         viewport: LayoutViewport,
         paint: Option<moli_layout::EmbeddedFramePaintRequest>,
-    ) -> Result<Option<moli_layout::EmbeddedFrameSnapshot<DomHandle>>, moli_layout::LayoutError>
-    {
-        const MAX_EMBEDDED_DOCUMENT_DEPTH: usize = 32;
-
-        let Some(document) = self.runtime.child_browsing_context_document_handle(frame) else {
-            return Ok(None);
-        };
-        if self.document_stack.len() >= MAX_EMBEDDED_DOCUMENT_DEPTH
-            || self.document_stack.contains(&document)
-        {
-            if self.frame_coverage == moli_layout::LayoutFrameCoverage::AllLayoutBoxes {
-                return Err(moli_layout::LayoutError::source_contract(
-                    "embedded frame coverage",
-                    "required Document exceeds the recursive frame depth or repeats an ancestor",
-                ));
-            }
-            return Ok(None);
-        }
-        let Some(root) = self
-            .runtime
-            .dom_host()
-            .dom()
-            .document_element_handle_for_document(document)
-        else {
-            return Ok(None);
-        };
-        let mut services = self
-            .embedded_document_services
-            .remove(&document)
-            .unwrap_or_default();
-        // A zero viewport has observable descendant geometry but no paint
-        // surface. Preserve the recursive coverage without allocating one.
-        let request = if let Some(paint) = paint
-            && viewport.css_width > 0
-            && viewport.css_height > 0
-        {
-            let capture = moli_layout::PaintCaptureRequest {
-                include_backgrounds: paint.include_backgrounds,
-                base_background_color: moli_layout::PaintColor::TRANSPARENT,
-                ..moli_layout::PaintCaptureRequest::viewport()
-            };
-            LayoutPassRequest::with_capture(viewport, self.reason, capture)
-                .with_paint_cull_rect(paint.cull_rect)
-        } else {
-            LayoutPassRequest::new(viewport, self.reason)
-        }
-        .with_frame_coverage(self.frame_coverage)
-        .with_scroll_projection(self.retain_scroll_projection)
-        .with_published_paint(
-            self.retain_published_paint && viewport.css_width > 0 && viewport.css_height > 0,
-        )
-        .with_screen_paint(
-            self.retain_screen_paint && viewport.css_width > 0 && viewport.css_height > 0,
-        );
-        let request = if self.retain_layout_world {
-            request.with_retained_layout_world()
-        } else {
-            request
-        };
-        let retained = self
-            .retained_frames
-            .remove(&frame)
-            .filter(|_| {
-                self.runtime
-                    .screen_frame_layout_owner_matches(frame, document, root)
-            })
-            .map(|(_, layout)| layout);
-        let result = build_native_layout_pass_recursive(
-            self.runtime,
-            root,
-            &mut services,
-            self.embedded_document_services,
-            request,
-            self.css_images,
-            self.environment_override,
-            self.document_stack,
-            self.original_container_sizes,
-            self.screen,
-            self.freeze_svg_inputs,
-            retained,
-        );
-        self.embedded_document_services.insert(document, services);
-        let output = result?;
-        Ok(Some(output.into_embedded_snapshot()))
+    ) -> Result<Option<moli_layout::EmbeddedFrameSnapshot<DomHandle>>, LayoutError> {
+        (self.render_frame)(self.feedback, frame, viewport, paint)
     }
+}
+
+/// Captures and legacy publications can assemble child paint during the
+/// parent's projection. The Document solver does not manage that traversal.
+fn build_page_document_layout<'host>(
+    runtime: &'host PageScriptHost,
+    root: DomHandle,
+    services: &mut DocumentLayoutServices,
+    embedded_document_services: &mut HashMap<DomHandle, DocumentLayout>,
+    request: LayoutPassRequest,
+    css_images: Option<&CssImagePaintSnapshot>,
+    environment_override: Option<crate::style_engine::StyloStyleEnvironment>,
+    document_stack: &mut Vec<DomHandle>,
+    feedback: &mut LayoutPassFeedback<'host>,
+    freeze_svg_inputs: bool,
+    retained: Option<Box<RetainedLayoutWorld<DomHandle>>>,
+) -> Result<LayoutPassResult<DomHandle>, LayoutError> {
+    const MAX_EMBEDDED_DOCUMENT_DEPTH: usize = 32;
+
+    let document = runtime
+        .dom_host()
+        .owner_document_handle(root)
+        .unwrap_or_else(|| runtime.document_handle());
+    document_stack.push(document);
+    let pass = build_document_layout_pass(
+        runtime,
+        root,
+        services,
+        request,
+        css_images,
+        environment_override,
+        feedback,
+        freeze_svg_inputs,
+        retained,
+        |feedback, frame, viewport, paint| {
+            let Some(document) = runtime.child_browsing_context_document_handle(frame) else {
+                return Ok(None);
+            };
+            if document_stack.len() >= MAX_EMBEDDED_DOCUMENT_DEPTH
+                || document_stack.contains(&document)
+            {
+                if request.frame_coverage() == moli_layout::LayoutFrameCoverage::AllLayoutBoxes {
+                    return Err(LayoutError::source_contract(
+                        "embedded frame coverage",
+                        "required Document exceeds the recursive frame depth or repeats an ancestor",
+                    ));
+                }
+                return Ok(None);
+            }
+            let Some(root) = runtime
+                .dom_host()
+                .dom()
+                .document_element_handle_for_document(document)
+            else {
+                return Ok(None);
+            };
+            let owner = runtime.current_child_document_task_owner(frame);
+            let visible = viewport.css_width > 0 && viewport.css_height > 0;
+            let retain_paint = feedback.screen.is_some() && owner.is_some() && visible;
+            // A zero viewport still has observable geometry.
+            let child_request = if let Some(paint) = paint
+                && visible
+            {
+                let capture = moli_layout::PaintCaptureRequest {
+                    include_backgrounds: paint.include_backgrounds,
+                    base_background_color: moli_layout::PaintColor::TRANSPARENT,
+                    ..moli_layout::PaintCaptureRequest::viewport()
+                };
+                LayoutPassRequest::with_capture(viewport, request.reason, capture)
+                    .with_paint_cull_rect(paint.cull_rect)
+            } else {
+                LayoutPassRequest::new(viewport, request.reason)
+            }
+            .with_frame_coverage(request.frame_coverage())
+            .with_scroll_projection(request.retains_scroll_projection())
+            .with_published_paint(request.retains_published_paint() && retain_paint)
+            .with_screen_paint(request.retains_screen_paint() && retain_paint);
+            let (child_request, retained) = if request.retains_layout_world()
+                && let Some(owner) = owner
+            {
+                let work = embedded_document_services
+                    .get_mut(&document)
+                    .and_then(|slot| slot.published.as_mut())
+                    .and_then(|member| member.take_work(Some(frame), owner, root));
+                (child_request.with_retained_layout_world(), work)
+            } else {
+                (child_request, None)
+            };
+            let mut services = embedded_document_services
+                .entry(document)
+                .or_default()
+                .services
+                .take()
+                .unwrap_or_default();
+            let result = build_page_document_layout(
+                runtime,
+                root,
+                &mut services,
+                embedded_document_services,
+                child_request,
+                css_images,
+                environment_override
+                    .map(crate::style_engine::StyloStyleEnvironment::without_print_media_size),
+                document_stack,
+                feedback,
+                freeze_svg_inputs,
+                retained,
+            );
+            embedded_document_services
+                .entry(document)
+                .or_default()
+                .services = Some(services);
+            let (tree, snapshot, work) = result?.into_embedded_snapshot();
+            feedback.embedded.insert(
+                document,
+                PublishedDocumentLayout::new(Some(frame), owner, tree, work, None),
+            );
+            Ok(Some(snapshot))
+        },
+    );
+    document_stack.pop();
+    pass
 }
 
 #[cfg(test)]

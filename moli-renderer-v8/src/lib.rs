@@ -109,6 +109,7 @@ mod resource_owner;
 mod resource_ready;
 mod runtime;
 mod runtime_binding_data;
+mod scheduling;
 mod script_execution;
 mod script_execution_control;
 mod script_provenance;
@@ -251,9 +252,9 @@ pub use runtime::RendererPopupActivationParts;
 #[cfg(feature = "devtools")]
 pub use runtime::RendererScreencastPaintSession;
 pub use runtime::{
-    CompletedWorkerRuntimeInspectorCommandDispatch, DetachedParserScriptFetchContinuation,
-    DevToolsSessionKey, ExternalRawDocumentBodyStream, JsRuntime, JsRuntimeOwner, PageId,
-    PendingHtmlPage, PendingRendererPageReplacement, PendingWorkerRuntimeInspectorSessionResponse,
+    CompletedWorkerRuntimeInspectorCommandDispatch, DevToolsSessionKey,
+    ExternalRawDocumentBodyStream, JsRuntime, JsRuntimeOwner, PageId, PendingHtmlPage,
+    PendingRendererPageReplacement, PendingWorkerRuntimeInspectorSessionResponse,
     PreparedRendererDocument, RendererAccessibilityPayloadsForObjectId,
     RendererActivityDiagnostics, RendererAgentAttachmentId, RendererAutofillAddressField,
     RendererAutofillCreditCard, RendererAutofillTriggerOutcome, RendererAutofillTriggerRequest,

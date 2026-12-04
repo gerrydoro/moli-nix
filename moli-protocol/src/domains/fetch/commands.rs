@@ -299,15 +299,6 @@ fn start_devtools_continue_intercepted_request_command(
                 snapshot.has_response_stage_candidate(pending.resource_type.into())
             });
         let intercept_response = command.intercept_response || configured_response_stage;
-        if let Some(continuation) = pending.detached_parser_script_fetch_continuation() {
-            if !continuation.continue_request(parsed_url) {
-                return FetchCommandTaskStep::Complete(CommandOutputPlan::error(
-                    -32000,
-                    "RequestNotFound",
-                ));
-            }
-            return FetchCommandTaskStep::Complete(CommandOutputPlan::success());
-        }
         let handle_auth_requests = conn.target_fetch_handle_auth_requests_for_owner(owner);
         let should_register =
             pending.resource_type != SubresourceResourceType::WebSocket || intercept_response;
@@ -384,32 +375,22 @@ fn start_devtools_continue_intercepted_request_command(
             pending.response_stage_url_match_policy =
                 crate::conn::ResponseStageUrlMatchPolicy::AlreadyMatched;
         }
-        if let Some(parsed) = parsed_url {
-            pending.navigation.requested_url = parsed;
-        }
-        if let Some(method) = command.method.clone() {
-            pending.navigation.request_method = method;
-        }
-        if let Some(body) = command.post_data.clone() {
-            pending.navigation.set_request_body_bytes(body);
-        }
-        if let Some(headers) = command.headers.clone() {
-            if command.context.protocol == FrontendProtocol::Cdp {
-                pending
-                    .navigation
-                    .redirect_headers
-                    .get_or_insert_with(|| pending.navigation.request_headers.clone());
-            } else {
-                pending.navigation.redirect_headers = None;
-            }
-            pending.navigation.request_headers = headers;
-        }
-        pending.request_cookie_report = page::navigation_cookie_access_report(
-            conn,
-            command_session_id,
-            &pending.navigation.requested_url,
-            &pending.navigation.request_method,
+        pending.apply_request_overrides(
+            parsed_url,
+            command.method.clone(),
+            command.post_data.clone(),
+            command.headers.clone(),
+            command.context.protocol == FrontendProtocol::Cdp,
         );
+        pending.request_cookie_report = match pending.interception.as_ref() {
+            Some(executor) => super::document_request::observe_navigation_request_cookies(executor),
+            None => page::navigation_cookie_access_report(
+                conn,
+                command_session_id,
+                &pending.navigation.requested_url,
+                &pending.navigation.request_method,
+            ),
+        };
         if super::navigation_interception::advance_navigation_request_stage(conn, &mut pending) {
             let event = super::request_paused_background_event(
                 pending.interception_session_id.as_deref(),
@@ -597,17 +578,6 @@ fn start_devtools_fail_intercepted_request_command(
         &request_id,
     ) {
         let pending = pending;
-        if let Some(continuation) = pending.detached_parser_script_fetch_continuation() {
-            if !continuation.fail(error_text.clone()) {
-                return FetchCommandTaskStep::Complete(CommandOutputPlan::error(
-                    -32000,
-                    "RequestNotFound",
-                ));
-            }
-            // The parser owner publishes the correlated failure, including
-            // all Network observers, through the normal completion path.
-            return FetchCommandTaskStep::Complete(CommandOutputPlan::success());
-        }
         let pending_page = match conn.start_subresource_command(
             owner,
             &pending.residence,
@@ -866,40 +836,28 @@ fn start_devtools_fulfill_intercepted_request_command(
         &request_id,
     ) {
         let pending = pending;
-        if let Some(continuation) = pending.detached_parser_script_fetch_continuation() {
-            let body = decoded_body
-                .unwrap_or_else(RendererSyntheticResponseBody::empty)
-                .into_body_bytes();
-            if !continuation.fulfill(response_code, response_headers, body) {
-                return FetchCommandTaskStep::Complete(CommandOutputPlan::error(
-                    -32000,
-                    "RequestNotFound",
-                ));
-            }
-            return FetchCommandTaskStep::Complete(CommandOutputPlan::success());
-        }
-        let network_request_id = pending.network_request_id.clone();
-        let websocket_socket_id = pending.websocket_socket_id;
-        let register_synthetic_websocket =
-            pending.resource_type == SubresourceResourceType::WebSocket && response_code == 101;
         let (url, method, body, headers) =
             pending.accumulated_request_stage_continue_modifications();
         let request_overrides =
-            (url.is_some() || method.is_some() || body.is_some() || headers.is_some()).then(|| {
-                Box::new(moli_fetch::RequestOverrides {
+            (url.is_some() || method.is_some() || body.is_some() || headers.is_some()).then_some(
+                moli_fetch::RequestOverrides {
                     url,
                     method,
                     body,
                     headers,
-                })
-            });
+                },
+            );
+        let network_request_id = pending.network_request_id.clone();
+        let websocket_socket_id = pending.websocket_socket_id;
+        let register_synthetic_websocket =
+            pending.resource_type == SubresourceResourceType::WebSocket && response_code == 101;
         let pending_page = match conn.start_subresource_command(
             owner,
             &pending.residence,
             RendererPageCommand::DevTools(
                 RendererDevToolsPageCommand::FulfillPendingSubresourceFetch {
                     internal_id: pending.internal_id,
-                    request_overrides,
+                    request_overrides: request_overrides.map(Box::new),
                     response_code,
                     response_headers: response_headers.clone(),
                     response_body: decoded_body

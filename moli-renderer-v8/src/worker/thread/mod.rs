@@ -61,8 +61,8 @@ use dispatch::{
     fail_service_worker_navigation_preload_response,
     finish_service_worker_navigation_preload_stream, fire_timer_callback,
     install_worker_promise_rejection_dispatch,
-    perform_worker_microtask_checkpoint_and_report_pending_promise_rejections,
-    start_service_worker_navigation_preload_response,
+    perform_worker_microtask_checkpoint_and_report_pending_promise_rejections, run_worker_task,
+    run_worker_task_with_admission, start_service_worker_navigation_preload_response,
 };
 use isolate::WorkerIsolateState;
 use moli_fetch::RequestCredentialsMode;
@@ -71,12 +71,13 @@ use runtime_inspector::WorkerRuntimeInspector;
 
 use super::global_scope::{
     WorkerFetchEvent, WorkerGlobalState, WorkerIsolateTimerQueues, WorkerOpfsCompletion,
-    WorkerWebCryptoCompletion, WorkerXhrCompletion, close_worker_owned_broadcast_channels,
-    close_worker_owned_message_ports, close_worker_owned_nested_workers,
-    dispatch_nested_worker_event, dispatch_worker_csp_violation_event,
-    dispatch_worker_websocket_event, drain_service_worker_client_focus_result,
-    drain_service_worker_client_navigate_result, drain_service_worker_client_query_result,
-    drain_service_worker_clients_open_window_result, drain_service_worker_get_notifications_result,
+    WorkerTimerId, WorkerWebCryptoCompletion, WorkerXhrCompletion,
+    close_worker_owned_broadcast_channels, close_worker_owned_message_ports,
+    close_worker_owned_nested_workers, dispatch_nested_worker_event,
+    dispatch_worker_csp_violation_event, dispatch_worker_websocket_event,
+    drain_service_worker_client_focus_result, drain_service_worker_client_navigate_result,
+    drain_service_worker_client_query_result, drain_service_worker_clients_open_window_result,
+    drain_service_worker_get_notifications_result,
     drain_service_worker_periodic_sync_get_tags_result,
     drain_service_worker_periodic_sync_registration_result,
     drain_service_worker_periodic_sync_unregistration_result,
@@ -100,15 +101,14 @@ use super::inspector_task_runner::WorkerInspectorTaskRunner;
 #[cfg(feature = "devtools")]
 use super::inspector_task_runner::{WorkerInspectorTask, WorkerInspectorTaskMode};
 use super::module_runtime::{
-    WorkerBootstrapError, WorkerModuleBootstrapResume, WorkerModuleBootstrapStart,
-    WorkerModuleEvaluationCompletion, WorkerModuleFetchedSource, WorkerModuleGraphFetchCompletion,
+    WorkerBootstrapError, WorkerBootstrapEvaluationResult, WorkerModuleBootstrapResume,
+    WorkerModuleBootstrapStart, WorkerModuleFetchedSource, WorkerModuleGraphFetchCompletion,
     WorkerModuleGraphFetchCspSource, WorkerModuleGraphFetchRequest, WorkerModulePendingBootstrap,
     WorkerModuleSource, complete_worker_module_graph_fetch,
     evaluate_module_worker_bootstrap_source, install_classic_worker_dynamic_module_runtime,
-    resume_worker_dynamic_module_evaluation, resume_worker_module_trees,
-    retire_worker_module_runtime, run_next_worker_dynamic_module_import,
-    take_worker_module_graph_fetches, worker_has_pending_dynamic_module_imports,
-    worker_has_runnable_dynamic_module_imports,
+    resume_worker_module_trees, retire_worker_module_runtime,
+    run_next_worker_dynamic_module_import, take_worker_module_graph_fetches,
+    worker_has_pending_dynamic_module_imports, worker_has_runnable_dynamic_module_imports,
 };
 
 pub(crate) use moli_webapi::worker_options::WorkerScriptKind;
@@ -587,7 +587,7 @@ mod worker_script_kind_tests {
 }
 
 pub(super) struct ActiveTimer {
-    id: u32,
+    id: WorkerTimerId,
     callback: super::timer_callback::WorkerTimerCallback,
     delay: Duration,
     is_interval: bool,
@@ -788,10 +788,19 @@ fn start_worker_module_graph_fetch(
         );
         return;
     };
+    let completion_load = load.clone();
     if let Err(error) = loader
         .request_client()
-        .fetch_cacheable_script_text_callback_with_load(fetch_request, load, send_completion)
+        .fetch_cacheable_script_text_callback_with_load(
+            fetch_request,
+            load.clone(),
+            move |result| {
+                completion_load.finish();
+                send_completion(result);
+            },
+        )
     {
+        load.finish();
         let _ = completion_tx.send(
             WorkerModuleGraphFetchCompletion::new(
                 fetch_id,
@@ -811,16 +820,10 @@ fn run_worker_file_reading_task(isolate: &mut v8::OwnedIsolate, context: &v8::Gl
     let scope = &mut scope.init();
     let ctx = v8::Local::new(scope, context);
     let scope = &mut v8::ContextScope::new(scope, ctx);
-    if super::global_scope::get_worker_state(scope)
-        .is_some_and(|state| !state.borrow().callback_task_delivery_allowed())
-    {
-        return;
-    }
-    if super::global_scope::drain_one_worker_blob_read(scope)
-        || flush_one_pending_file_reading_task(scope)
-    {
-        perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-    }
+    run_worker_task(scope, |scope| {
+        super::global_scope::drain_one_worker_blob_read(scope)
+            || flush_one_pending_file_reading_task(scope)
+    });
 }
 
 fn worker_has_pending_module_runtime_activity(
@@ -856,17 +859,8 @@ fn worker_has_pending_indexed_db_tasks(
     crate::context_bootstrap::indexed_db_has_pending_tasks(scope)
 }
 
-fn flush_one_worker_indexed_db_task(
-    scope: &mut v8::PinScope<'_, '_>,
-    state: &Rc<RefCell<WorkerGlobalState>>,
-    module_graph_fetch_tx: &mpsc::UnboundedSender<WorkerModuleGraphFetchCompletion>,
-) {
-    let flushed = crate::context_bootstrap::flush_next_indexed_db_task(scope);
-    if !flushed {
-        return;
-    }
-    perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-    drain_worker_dynamic_module_imports(scope, state, module_graph_fetch_tx);
+fn flush_one_worker_indexed_db_task(scope: &mut v8::PinScope<'_, '_>) {
+    run_worker_task(scope, crate::context_bootstrap::flush_next_indexed_db_task);
 }
 
 fn flush_worker_module_fetches(
@@ -902,21 +896,7 @@ fn flush_worker_module_fetches(
 
 use crate::worker::script_loading::report_service_worker_script_resource as report_service_worker_module_script_resource;
 
-fn drain_worker_dynamic_module_imports(
-    scope: &mut v8::PinScope<'_, '_>,
-    state: &Rc<RefCell<WorkerGlobalState>>,
-    module_graph_fetch_tx: &mpsc::UnboundedSender<WorkerModuleGraphFetchCompletion>,
-) {
-    const MAX_DYNAMIC_IMPORT_DRAIN_STEPS: usize = 1_000;
-    for _ in 0..MAX_DYNAMIC_IMPORT_DRAIN_STEPS {
-        if !run_next_worker_dynamic_module_import(scope) {
-            break;
-        }
-        flush_worker_module_fetches(scope, state, module_graph_fetch_tx);
-    }
-}
-
-fn drain_worker_dynamic_module_imports_for_context(
+fn run_worker_dynamic_module_import(
     isolate: &mut v8::OwnedIsolate,
     context: &v8::Global<v8::Context>,
     state: &Rc<RefCell<WorkerGlobalState>>,
@@ -926,7 +906,26 @@ fn drain_worker_dynamic_module_imports_for_context(
     let scope = &mut scope.init();
     let ctx = v8::Local::new(scope, context);
     let scope = &mut v8::ContextScope::new(scope, ctx);
-    drain_worker_dynamic_module_imports(scope, state, module_graph_fetch_tx);
+    if run_worker_task(scope, run_next_worker_dynamic_module_import) {
+        flush_worker_module_fetches(scope, state, module_graph_fetch_tx);
+    }
+}
+
+fn run_worker_completion<T>(
+    isolate: &mut v8::OwnedIsolate,
+    context: &v8::Global<v8::Context>,
+    state: &Rc<RefCell<WorkerGlobalState>>,
+    completion: T,
+    dispatch: impl FnOnce(&mut v8::PinScope<'_, '_>, &Rc<RefCell<WorkerGlobalState>>, T),
+) {
+    let scope = pin!(v8::HandleScope::new(isolate));
+    let scope = &mut scope.init();
+    let ctx = v8::Local::new(scope, context);
+    let scope = &mut v8::ContextScope::new(scope, ctx);
+    run_worker_task(scope, |scope| {
+        dispatch(scope, state, completion);
+        true
+    });
 }
 
 #[cfg(feature = "devtools")]
@@ -934,26 +933,23 @@ fn dispatch_worker_inspector_task(
     worker_isolate: &mut WorkerIsolateState,
     context: &v8::Global<v8::Context>,
     task: WorkerInspectorTask,
-    state: &Rc<RefCell<WorkerGlobalState>>,
-    module_graph_fetch_tx: &mpsc::UnboundedSender<WorkerModuleGraphFetchCompletion>,
 ) {
     let (isolate, inspector) = worker_isolate.worker_isolate_and_runtime_inspector();
-    inspector.execute_task(isolate, task);
+    if !inspector.execute_task(isolate, task) {
+        return;
+    }
     let scope = pin!(v8::HandleScope::new(isolate));
     let scope = &mut scope.init();
     let ctx = v8::Local::new(scope, context);
     let scope = &mut v8::ContextScope::new(scope, ctx);
-    perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-    drain_worker_dynamic_module_imports(scope, state, module_graph_fetch_tx);
+    runtime_inspector::finish_worker_inspector_dispatch(scope);
 }
 
 async fn run_worker_pre_bootstrap_debugger_pause(
     worker_isolate: &mut WorkerIsolateState,
-    #[cfg(feature = "devtools")] context: &v8::Global<v8::Context>,
+    context: &v8::Global<v8::Context>,
     state: &Rc<RefCell<WorkerGlobalState>>,
-    #[cfg(feature = "devtools")] module_graph_fetch_tx: &mpsc::UnboundedSender<
-        WorkerModuleGraphFetchCompletion,
-    >,
+    module_graph_fetch_tx: &mpsc::UnboundedSender<WorkerModuleGraphFetchCompletion>,
     script_url: &str,
     rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
     pending_bootstrap_messages: &mut VecDeque<WorkerMessage>,
@@ -963,7 +959,27 @@ async fn run_worker_pre_bootstrap_debugger_pause(
         if inspector_task_runner.take_resume_requested() {
             return true;
         }
-        match rx.recv().await {
+        // Inspector can queue imports before the initial script. Start their
+        // fetches here and leave completions to the normal owner loop.
+        let has_runnable_imports = state.borrow().callback_task_delivery_allowed()
+            && worker_has_runnable_module_runtime_activity(
+                worker_isolate.worker_isolate_mut(),
+                context,
+            );
+        let message = tokio::select! {
+            message = rx.recv() => message,
+            _ = async {}, if has_runnable_imports => {
+                run_worker_dynamic_module_import(
+                    worker_isolate.worker_isolate_mut(),
+                    context,
+                    state,
+                    module_graph_fetch_tx,
+                );
+                tokio::task::consume_budget().await;
+                continue;
+            }
+        };
+        match message {
             Some(WorkerMessage::Start) => return true,
             Some(WorkerMessage::RunEnvironmentNotification) => {
                 if let Some(invalidation) = inspector_task_runner.claim_environment_for_owner() {
@@ -975,13 +991,7 @@ async fn run_worker_pre_bootstrap_debugger_pause(
             #[cfg(feature = "devtools")]
             Some(WorkerMessage::RunInspectorTask(mode)) => {
                 if let Some(task) = inspector_task_runner.claim_task(mode) {
-                    dispatch_worker_inspector_task(
-                        worker_isolate,
-                        context,
-                        task,
-                        state,
-                        module_graph_fetch_tx,
-                    );
+                    dispatch_worker_inspector_task(worker_isolate, context, task);
                 }
                 if mode == WorkerInspectorTaskMode::Interrupt {
                     inspector_task_runner.request_interrupt_if_needed();
@@ -1649,7 +1659,7 @@ async fn worker_main(
     let (module_graph_fetch_tx, mut module_graph_fetch_rx) =
         mpsc::unbounded_channel::<WorkerModuleGraphFetchCompletion>();
     let (module_evaluation_tx, mut module_evaluation_rx) =
-        mpsc::unbounded_channel::<WorkerModuleEvaluationCompletion>();
+        mpsc::unbounded_channel::<WorkerBootstrapEvaluationResult>();
     let (websocket_event_tx, mut websocket_event_rx) =
         tokio::sync::mpsc::channel::<moli_websocket::Event>(1);
     let (webcrypto_completion_tx, mut webcrypto_completion_rx) =
@@ -1753,6 +1763,7 @@ async fn worker_main(
         service_worker_client_id,
         message_port_registry,
         message_port_wrappers: std::collections::HashMap::new(),
+        message_port_delivery_tasks: Default::default(),
         shared_worker_connection_ports: std::collections::HashSet::new(),
         broadcast_channel_registry,
         broadcast_channel_storage_key,
@@ -1870,10 +1881,8 @@ async fn worker_main(
     if pause_evaluation_until_debugger
         && !run_worker_pre_bootstrap_debugger_pause(
             &mut worker_isolate,
-            #[cfg(feature = "devtools")]
             &context,
             &state,
-            #[cfg(feature = "devtools")]
             &module_graph_fetch_tx,
             &script_url,
             &mut rx,
@@ -1886,61 +1895,61 @@ async fn worker_main(
         terminated_before_bootstrap = true;
     }
 
-    if !terminated_before_bootstrap {
+    let bootstrap_started = !terminated_before_bootstrap && {
         let (isolate, _) = worker_isolate.worker_isolate_and_runtime_inspector();
         let scope = pin!(v8::HandleScope::new(isolate));
         let scope = &mut scope.init();
         let ctx = v8::Local::new(scope, &context);
         let scope = &mut v8::ContextScope::new(scope, ctx);
-        let global = ctx.global(scope);
-        let referrer_policy = { state.borrow().referrer_policy.clone() };
+        run_worker_task(scope, |scope| {
+            let global = ctx.global(scope);
+            let referrer_policy = { state.borrow().referrer_policy.clone() };
 
-        // ── Evaluate the worker script ─────────────────────────────────────
-        let start = evaluate_worker_bootstrap_script(
-            scope,
-            &script_source,
-            &script_url,
-            script_kind,
-            module_static_import_initiator_url,
-            module_credentials_mode,
-            referrer_policy,
-            module_evaluation_tx.clone(),
-        );
-        flush_worker_module_fetches(scope, &state, &module_graph_fetch_tx);
-        match start {
-            WorkerBootstrapStart::Complete => {
-                bootstrap_completion.mark_success(worker_bootstrap_success(scope, global, &state));
+            // ── Evaluate the worker script ─────────────────────────────────────
+            let start = evaluate_worker_bootstrap_script(
+                scope,
+                &script_source,
+                &script_url,
+                script_kind,
+                module_static_import_initiator_url,
+                module_credentials_mode,
+                referrer_policy,
+                module_evaluation_tx.clone(),
+            );
+            flush_worker_module_fetches(scope, &state, &module_graph_fetch_tx);
+            match start {
+                WorkerBootstrapStart::Complete => {
+                    bootstrap_completion
+                        .mark_success(worker_bootstrap_success(scope, global, &state));
+                }
+                WorkerBootstrapStart::Pending(bootstrap) => {
+                    pending_module_bootstrap = Some(bootstrap);
+                }
+                WorkerBootstrapStart::Failed { error, phase } => {
+                    let parent_event_kind = error.event_kind;
+                    let error_source = if script_kind == WorkerScriptKind::Classic {
+                        WorkerErrorSource::InitialScriptEvaluation
+                    } else {
+                        WorkerErrorSource::Runtime
+                    };
+                    let handled = bootstrap_completion.report_failure(
+                        scope,
+                        global,
+                        *error,
+                        &script_url,
+                        phase,
+                        error_source,
+                        &parent_tx,
+                    );
+                    bootstrap_failed = phase == WorkerErrorPhase::Bootstrap
+                        && !handled
+                        && parent_event_kind == WorkerParentErrorEventKind::Event;
+                }
             }
-            WorkerBootstrapStart::Pending(bootstrap) => {
-                pending_module_bootstrap = Some(bootstrap);
-            }
-            WorkerBootstrapStart::Failed { error, phase } => {
-                let parent_event_kind = error.event_kind;
-                let error_source = if script_kind == WorkerScriptKind::Classic {
-                    WorkerErrorSource::InitialScriptEvaluation
-                } else {
-                    WorkerErrorSource::Runtime
-                };
-                let handled = bootstrap_completion.report_failure(
-                    scope,
-                    global,
-                    *error,
-                    &script_url,
-                    phase,
-                    error_source,
-                    &parent_tx,
-                );
-                bootstrap_failed = phase == WorkerErrorPhase::Bootstrap
-                    && !handled
-                    && parent_event_kind == WorkerParentErrorEventKind::Event;
-            }
-        }
-
-        // Run microtask checkpoint after initial script evaluation.
-        perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-        drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
-    }
-    if !terminated_before_bootstrap && pending_module_bootstrap.is_none() {
+            true
+        })
+    };
+    if bootstrap_started && pending_module_bootstrap.is_none() {
         forward_worker_script_loaded(worker_isolate.worker_runtime_inspector(), &parent_tx);
     }
     if bootstrap_failed {
@@ -1957,7 +1966,15 @@ async fn worker_main(
             break;
         }
 
-        if state.borrow().closed {
+        let closing = state.borrow().closed;
+        // The last admitted task can settle top-level await and call close().
+        // Publish that already-ready bootstrap result before shutting down.
+        let bootstrap_evaluation_at_close = if closing && pending_module_bootstrap.is_some() {
+            module_evaluation_rx.try_recv().ok()
+        } else {
+            None
+        };
+        if closing && bootstrap_evaluation_at_close.is_none() {
             trace!(url = %script_url, "worker closed via self.close()");
             break;
         }
@@ -1981,9 +1998,7 @@ async fn worker_main(
         {
             let cancelled_timers = worker_timer_queues.drain_cancelled();
             if !cancelled_timers.is_empty() {
-                let cancelled: std::collections::HashSet<u32> =
-                    cancelled_timers.into_iter().collect();
-                active_timers.retain(|t| !cancelled.contains(&t.id));
+                active_timers.retain(|timer| !cancelled_timers.contains(&timer.id));
             }
         }
 
@@ -2000,18 +2015,25 @@ async fn worker_main(
         let has_pending_indexed_db_tasks =
             worker_has_pending_indexed_db_tasks(worker_isolate.worker_isolate_mut(), &context);
 
-        let has_ready_file_reading_tasks = {
+        let (has_ready_file_reading_tasks, has_ready_message_port_tasks) = {
             let state = state.borrow();
-            !state.file_reading_tasks.is_empty() || !state.ready_blob_reads.lock().is_empty()
+            (
+                !state.file_reading_tasks.is_empty() || !state.ready_blob_reads.lock().is_empty(),
+                pending_module_bootstrap.is_none() && state.message_port_delivery_tasks.has_ready(),
+            )
         };
+
+        enum WorkerModuleCompletion {
+            GraphFetch(Box<WorkerModuleGraphFetchCompletion>),
+            Evaluation(WorkerBootstrapEvaluationResult),
+        }
 
         enum WorkerLoopWake {
             FileReading,
             Message(Option<WorkerMessage>),
             Fetch(Option<WorkerFetchEvent>),
             Xhr(Option<WorkerXhrCompletion>),
-            ModuleGraphFetch(Option<Box<WorkerModuleGraphFetchCompletion>>),
-            ModuleEvaluation(Option<WorkerModuleEvaluationCompletion>),
+            ModuleCompletion(Option<WorkerModuleCompletion>),
             ModuleRuntime,
             IndexedDb,
             RuntimeWake(Option<()>),
@@ -2021,41 +2043,48 @@ async fn worker_main(
             Timer,
         }
 
-        // Wait for either a message, a fetch completion, or a timer.
-        let wake = if pending_module_bootstrap.is_none()
+        let next_message = async {
+            if has_ready_message_port_tasks {
+                // Participate in the same cooperative budget as rx.recv().
+                // Take the task only once the yield is complete.
+                tokio::task::consume_budget().await;
+                state.borrow_mut().message_port_delivery_tasks.take_ready()
+            } else {
+                rx.recv().await
+            }
+        };
+        // Replay messages held during bootstrap in order. Other ready sources,
+        // including dynamic imports, compete in the same selection.
+        let wake = if let Some(completion) = bootstrap_evaluation_at_close {
+            WorkerLoopWake::ModuleCompletion(Some(WorkerModuleCompletion::Evaluation(completion)))
+        } else if !has_ready_message_port_tasks
+            && pending_module_bootstrap.is_none()
             && let Some(message) = pending_bootstrap_messages.pop_front()
         {
             WorkerLoopWake::Message(Some(message))
-        } else if has_runnable_module_runtime_activity {
-            WorkerLoopWake::ModuleRuntime
-        } else if let Some(deadline) = nearest_timer {
-            tokio::select! {
-                msg = rx.recv() => WorkerLoopWake::Message(msg),
-                completion = fetch_completion_rx.recv() => WorkerLoopWake::Fetch(completion),
-                completion = xhr_completion_rx.recv() => WorkerLoopWake::Xhr(completion),
-                completion = module_graph_fetch_rx.recv() => WorkerLoopWake::ModuleGraphFetch(completion.map(Box::new)),
-                completion = module_evaluation_rx.recv() => WorkerLoopWake::ModuleEvaluation(completion),
-                wake = worker_runtime_wake_rx.recv() => WorkerLoopWake::RuntimeWake(wake),
-                event = websocket_event_rx.recv() => WorkerLoopWake::WebSocket(event),
-                completion = webcrypto_completion_rx.recv() => WorkerLoopWake::WebCrypto(completion),
-                completion = opfs_completion_rx.recv() => WorkerLoopWake::Opfs(completion),
-                _ = async {}, if has_pending_indexed_db_tasks => WorkerLoopWake::IndexedDb,
-                _ = async {}, if has_ready_file_reading_tasks => WorkerLoopWake::FileReading,
-                _ = tokio::time::sleep_until(deadline) => WorkerLoopWake::Timer,
-            }
         } else {
             tokio::select! {
-                msg = rx.recv() => WorkerLoopWake::Message(msg),
+                msg = next_message => WorkerLoopWake::Message(msg),
                 completion = fetch_completion_rx.recv() => WorkerLoopWake::Fetch(completion),
                 completion = xhr_completion_rx.recv() => WorkerLoopWake::Xhr(completion),
-                completion = module_graph_fetch_rx.recv() => WorkerLoopWake::ModuleGraphFetch(completion.map(Box::new)),
-                completion = module_evaluation_rx.recv() => WorkerLoopWake::ModuleEvaluation(completion),
+                completion = module_graph_fetch_rx.recv() => WorkerLoopWake::ModuleCompletion(
+                    completion.map(|completion| WorkerModuleCompletion::GraphFetch(Box::new(completion))),
+                ),
+                completion = module_evaluation_rx.recv() => WorkerLoopWake::ModuleCompletion(
+                    completion.map(WorkerModuleCompletion::Evaluation),
+                ),
                 wake = worker_runtime_wake_rx.recv() => WorkerLoopWake::RuntimeWake(wake),
                 event = websocket_event_rx.recv() => WorkerLoopWake::WebSocket(event),
                 completion = webcrypto_completion_rx.recv() => WorkerLoopWake::WebCrypto(completion),
                 completion = opfs_completion_rx.recv() => WorkerLoopWake::Opfs(completion),
+                _ = async {}, if has_runnable_module_runtime_activity => WorkerLoopWake::ModuleRuntime,
                 _ = async {}, if has_pending_indexed_db_tasks => WorkerLoopWake::IndexedDb,
                 _ = async {}, if has_ready_file_reading_tasks => WorkerLoopWake::FileReading,
+                _ = async {
+                    if let Some(deadline) = nearest_timer {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if nearest_timer.is_some() => WorkerLoopWake::Timer,
             }
         };
 
@@ -2098,15 +2127,16 @@ async fn worker_main(
                 // One FileReading task per turn, with its cleanup checkpoint.
                 // Replenishing this source must not postpone timers or messages.
                 run_worker_file_reading_task(worker_isolate.worker_isolate_mut(), &context);
-                if !state.borrow().callback_task_delivery_allowed() {
-                    break;
+                {
+                    let state = state.borrow();
+                    if state.closed {
+                        continue;
+                    }
+                    if !state.callback_invocation_allowed() {
+                        break;
+                    }
                 }
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
+
                 // The ready source above does not await I/O. Participate in
                 // Tokio's budget so other worker-runtime futures also progress.
                 tokio::task::consume_budget().await;
@@ -2117,22 +2147,18 @@ async fn worker_main(
                     continue;
                 }
                 dispatch_message_event(worker_isolate.worker_isolate_mut(), &context, &payload);
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
-            WorkerLoopWake::Message(Some(WorkerMessage::MessagePortWake(port_id))) => {
+            WorkerLoopWake::Message(Some(WorkerMessage::MessagePortWake(port_id, task))) => {
                 if pending_module_bootstrap.is_some() {
-                    pending_bootstrap_messages.push_back(WorkerMessage::MessagePortWake(port_id));
+                    pending_bootstrap_messages
+                        .push_back(WorkerMessage::MessagePortWake(port_id, task));
                     continue;
                 }
                 let execution_terminated = dispatch_message_port_event(
                     worker_isolate.worker_isolate_mut(),
                     &context,
                     port_id,
+                    task,
                     &parent_tx,
                     &script_url,
                 );
@@ -2140,12 +2166,6 @@ async fn worker_main(
                     trace!(url = %script_url, "worker termination interrupted MessagePort delivery");
                     break;
                 }
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::SharedWorkerConnect(port_id))) => {
                 if pending_module_bootstrap.is_some() {
@@ -2158,12 +2178,6 @@ async fn worker_main(
                     &context,
                     port_id,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::BroadcastChannelWake(channel_id))) => {
                 if pending_module_bootstrap.is_some() {
@@ -2175,12 +2189,6 @@ async fn worker_main(
                     worker_isolate.worker_isolate_mut(),
                     &context,
                     channel_id,
-                );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
                 );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerLifecycleEvent(event))) => {
@@ -2195,12 +2203,6 @@ async fn worker_main(
                     &state,
                     *event,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerFetchEvent(event))) => {
                 if pending_module_bootstrap.is_some() {
@@ -2214,12 +2216,6 @@ async fn worker_main(
                     &state,
                     *event,
                     &parent_tx,
-                );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
                 );
             }
             WorkerLoopWake::Message(Some(
@@ -2237,12 +2233,6 @@ async fn worker_main(
                     &state,
                     *started,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerNavigationPreloadStreamChunk(chunk),
@@ -2258,12 +2248,6 @@ async fn worker_main(
                     &context,
                     &state,
                     chunk,
-                );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
                 );
             }
             WorkerLoopWake::Message(Some(
@@ -2281,12 +2265,6 @@ async fn worker_main(
                     &state,
                     *finished,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerNavigationPreloadFailure(failure),
@@ -2302,12 +2280,6 @@ async fn worker_main(
                     &context,
                     &state,
                     *failure,
-                );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
                 );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerFetchStreamCancel {
@@ -2330,12 +2302,6 @@ async fn worker_main(
                     event_id,
                     body_source_id,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerFetchRequestSignalAbort { event_id, reason },
@@ -2353,12 +2319,6 @@ async fn worker_main(
                     event_id,
                     reason,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerMessageEvent(event))) => {
                 if pending_module_bootstrap.is_some() {
@@ -2371,12 +2331,6 @@ async fn worker_main(
                     &context,
                     &state,
                     *event,
-                );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
                 );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerNotificationEvent(event))) => {
@@ -2392,12 +2346,6 @@ async fn worker_main(
                     *event,
                     &parent_tx,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerPushEvent(event))) => {
                 if pending_module_bootstrap.is_some() {
@@ -2411,12 +2359,6 @@ async fn worker_main(
                     &state,
                     *event,
                     &parent_tx,
-                );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
                 );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerSyncEvent(event))) => {
@@ -2432,12 +2374,6 @@ async fn worker_main(
                     *event,
                     &parent_tx,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerPeriodicSyncEvent(event))) => {
                 if pending_module_bootstrap.is_some() {
@@ -2452,12 +2388,6 @@ async fn worker_main(
                     *event,
                     &parent_tx,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerControllerChange)) => {
                 if pending_module_bootstrap.is_some() {
@@ -2469,12 +2399,6 @@ async fn worker_main(
                     worker_isolate.worker_isolate_mut(),
                     &context,
                 );
-                drain_worker_dynamic_module_imports_for_context(
-                    worker_isolate.worker_isolate_mut(),
-                    &context,
-                    &state,
-                    &module_graph_fetch_tx,
-                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerClientQueryResult(
                 result,
@@ -2484,13 +2408,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerClientQueryResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_client_query_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_client_query_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerClientNavigateResult(
                 result,
@@ -2500,13 +2424,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerClientNavigateResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_client_navigate_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_client_navigate_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerClientFocusResult(
                 result,
@@ -2516,13 +2440,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerClientFocusResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_client_focus_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_client_focus_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerClientsOpenWindowResult(
                 result,
@@ -2532,13 +2456,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerClientsOpenWindowResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_clients_open_window_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_clients_open_window_result,
+                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerRegistrationUpdateResult(result),
@@ -2548,13 +2472,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerRegistrationUpdateResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_registration_update_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_registration_update_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerShowNotificationResult(
                 result,
@@ -2564,13 +2488,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerShowNotificationResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_show_notification_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_show_notification_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerGetNotificationsResult(
                 result,
@@ -2580,13 +2504,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerGetNotificationsResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_get_notifications_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_get_notifications_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerSyncRegistrationResult(
                 result,
@@ -2596,13 +2520,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerSyncRegistrationResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_sync_registration_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_sync_registration_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerSyncGetTagsResult(
                 result,
@@ -2612,13 +2536,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerSyncGetTagsResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_sync_get_tags_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_sync_get_tags_result,
+                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerPeriodicSyncRegistrationResult(result),
@@ -2629,13 +2553,13 @@ async fn worker_main(
                     );
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_periodic_sync_registration_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_periodic_sync_registration_result,
+                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerPeriodicSyncGetTagsResult(result),
@@ -2646,13 +2570,13 @@ async fn worker_main(
                     );
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_periodic_sync_get_tags_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_periodic_sync_get_tags_result,
+                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerPeriodicSyncUnregistrationResult(result),
@@ -2663,13 +2587,13 @@ async fn worker_main(
                     );
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_periodic_sync_unregistration_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_periodic_sync_unregistration_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerPushSubscribeResult(
                 result,
@@ -2679,13 +2603,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerPushSubscribeResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_push_subscribe_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_push_subscribe_result,
+                );
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::ServiceWorkerPushGetSubscriptionResult(result),
@@ -2696,13 +2620,13 @@ async fn worker_main(
                     );
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_push_get_subscription_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_push_get_subscription_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::ServiceWorkerPushUnsubscribeResult(
                 result,
@@ -2712,13 +2636,13 @@ async fn worker_main(
                         .push_back(WorkerMessage::ServiceWorkerPushUnsubscribeResult(result));
                     continue;
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_service_worker_push_unsubscribe_result(scope, &state, result);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    result,
+                    drain_service_worker_push_unsubscribe_result,
+                );
             }
             WorkerLoopWake::Message(Some(WorkerMessage::RunNetworkingTask)) => {
                 // Body consumption can fulfill module top-level await, so these
@@ -2729,20 +2653,15 @@ async fn worker_main(
                     let scope = &mut scope.init();
                     let ctx = callback.target_context(scope);
                     let scope = &mut v8::ContextScope::new(scope, ctx);
-                    if let super::timer_callback::WorkerTimerCallbackOutcome::Threw(report) =
-                        callback.invoke(scope, &[])
-                    {
-                        dispatch_current_worker_callback_exception(scope, *report);
-                    }
-                    perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(
-                        scope,
-                    );
+                    run_worker_task(scope, |scope| {
+                        if let super::timer_callback::WorkerTimerCallbackOutcome::Threw(report) =
+                            callback.invoke(scope, &[])
+                        {
+                            dispatch_current_worker_callback_exception(scope, *report);
+                        }
+                        true
+                    });
                 }
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
             }
             WorkerLoopWake::Message(Some(WorkerMessage::DispatchPendingPromiseRejections)) => {
                 if pending_module_bootstrap.is_some() {
@@ -2754,9 +2673,10 @@ async fn worker_main(
                 let scope = &mut scope.init();
                 let ctx = v8::Local::new(scope, &context);
                 let scope = &mut v8::ContextScope::new(scope, ctx);
-                dispatch_queued_worker_promise_rejections(scope);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_task(scope, |scope| {
+                    dispatch_queued_worker_promise_rejections(scope);
+                    true
+                });
             }
             WorkerLoopWake::Message(Some(
                 WorkerMessage::DispatchContentSecurityPolicyViolation(violation),
@@ -2771,11 +2691,12 @@ async fn worker_main(
                 let scope = &mut scope.init();
                 let ctx = v8::Local::new(scope, &context);
                 let scope = &mut v8::ContextScope::new(scope, ctx);
-                super::global_scope::dispatch_worker_csp_violation_event_for_state(
-                    scope, &state, &violation,
-                );
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_task(scope, |scope| {
+                    super::global_scope::dispatch_worker_csp_violation_event_for_state(
+                        scope, &state, &violation,
+                    );
+                    true
+                });
             }
             WorkerLoopWake::Message(Some(WorkerMessage::NestedWorkerEvent {
                 worker_id,
@@ -2790,34 +2711,47 @@ async fn worker_main(
                 let scope = &mut scope.init();
                 let ctx = v8::Local::new(scope, &context);
                 let scope = &mut v8::ContextScope::new(scope, ctx);
-                let result = dispatch_nested_worker_event(scope, &state, worker_id, *message);
-                if let Some(mut error) = result.unhandled_error {
-                    let global = ctx.global(scope);
-                    // Propagation to the owner's global uses omitError: the
-                    // child exception cannot cross the worker agent boundary.
-                    let omitted_error = v8::null(scope).into();
-                    let handled =
-                        dispatch_worker_error_event(scope, global, &error, Some(omitted_error));
-                    if handled
-                        || !matches!(
-                            state.borrow().global_kind,
-                            WorkerGlobalKind::Dedicated { .. }
-                        )
-                    {
-                        error.complete(|| {
-                            crate::ErrorReportOutcome::from_default_prevented(handled)
-                        });
+                let mut pending_message = Some(message);
+                let ran = run_worker_task(scope, |scope| {
+                    let message = pending_message
+                        .take()
+                        .expect("selected nested worker event");
+                    let result = dispatch_nested_worker_event(scope, &state, worker_id, *message);
+                    if let Some(mut error) = result.unhandled_error {
+                        let global = ctx.global(scope);
+                        // Propagation to the owner's global uses omitError: the
+                        // child exception cannot cross the worker agent boundary.
+                        let omitted_error = v8::null(scope).into();
+                        let handled =
+                            dispatch_worker_error_event(scope, global, &error, Some(omitted_error));
+                        if handled
+                            || !matches!(
+                                state.borrow().global_kind,
+                                WorkerGlobalKind::Dedicated { .. }
+                            )
+                        {
+                            error.complete(|| {
+                                crate::ErrorReportOutcome::from_default_prevented(handled)
+                            });
+                        }
+                        if !handled {
+                            error.source = WorkerErrorSource::Runtime;
+                            let _ = parent_tx.send(WorkerToParentMessage::Error(error));
+                        }
                     }
-                    if !handled {
-                        error.source = WorkerErrorSource::Runtime;
-                        let _ = parent_tx.send(WorkerToParentMessage::Error(error));
-                    }
-                }
-                if result.dispatched {
-                    perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(
-                        scope,
+                    result.dispatched
+                });
+                if !ran
+                    && let Some(message) = pending_message
+                    && matches!(
+                        state.borrow().global_kind,
+                        WorkerGlobalKind::Dedicated { .. }
+                    )
+                {
+                    crate::worker::forward_nested_worker_error_after_owner_close(
+                        WorkerMessage::NestedWorkerEvent { worker_id, message },
+                        &parent_tx,
                     );
-                    drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
                 }
             }
             // An external debugger may already have released bootstrap.
@@ -2830,17 +2764,36 @@ async fn worker_main(
             #[cfg(feature = "devtools")]
             WorkerLoopWake::Message(Some(WorkerMessage::RunInspectorTask(mode))) => {
                 if let Some(task) = inspector_task_runner.claim_task(mode) {
-                    dispatch_worker_inspector_task(
-                        &mut worker_isolate,
-                        &context,
-                        task,
-                        &state,
-                        &module_graph_fetch_tx,
-                    );
+                    dispatch_worker_inspector_task(&mut worker_isolate, &context, task);
                 }
                 if mode == WorkerInspectorTaskMode::Interrupt {
                     inspector_task_runner.request_interrupt_if_needed();
                 }
+            }
+            #[cfg(test)]
+            WorkerLoopWake::Message(Some(WorkerMessage::ModuleRuntimeDiagnostics {
+                response_tx,
+            })) => {
+                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
+                let scope = &mut scope.init();
+                let ctx = v8::Local::new(scope, &context);
+                let scope = &mut v8::ContextScope::new(scope, ctx);
+                let _ = response_tx.send(super::module_runtime::worker_module_runtime_diagnostics(
+                    scope,
+                ));
+            }
+            #[cfg(test)]
+            WorkerLoopWake::Message(Some(WorkerMessage::ArmRuntimeCooperationProbe {
+                armed_tx,
+                release_rx,
+                completed_tx,
+            })) => {
+                tokio::task::spawn_local(async move {
+                    if release_rx.await.is_ok() {
+                        let _ = completed_tx.send(());
+                    }
+                });
+                let _ = armed_tx.send(());
             }
             #[cfg(test)]
             WorkerLoopWake::Message(Some(WorkerMessage::ResourceOwnerSlotDiagnostics {
@@ -2911,19 +2864,21 @@ async fn worker_main(
                 // No message, but we might have timers or pending async work to process.
             }
             WorkerLoopWake::ModuleRuntime => {
-                drain_worker_dynamic_module_imports_for_context(
+                run_worker_dynamic_module_import(
                     worker_isolate.worker_isolate_mut(),
                     &context,
                     &state,
                     &module_graph_fetch_tx,
                 );
+                // V8 scopes and borrows are gone before yielding the runtime.
+                tokio::task::consume_budget().await;
             }
             WorkerLoopWake::IndexedDb => {
                 let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
                 let scope = &mut scope.init();
                 let ctx = v8::Local::new(scope, &context);
                 let scope = &mut v8::ContextScope::new(scope, ctx);
-                flush_one_worker_indexed_db_task(scope, &state, &module_graph_fetch_tx);
+                flush_one_worker_indexed_db_task(scope);
             }
             WorkerLoopWake::RuntimeWake(Some(())) => {
                 let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
@@ -2931,12 +2886,11 @@ async fn worker_main(
                 let ctx = v8::Local::new(scope, &context);
                 let scope = &mut v8::ContextScope::new(scope, ctx);
                 if crate::context_bootstrap::indexed_db_has_pending_tasks(scope) {
-                    flush_one_worker_indexed_db_task(scope, &state, &module_graph_fetch_tx);
+                    flush_one_worker_indexed_db_task(scope);
                 } else {
                     perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(
                         scope,
                     );
-                    drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
                 }
             }
             WorkerLoopWake::RuntimeWake(None) => {
@@ -2945,13 +2899,13 @@ async fn worker_main(
                 // shutdown and pending work.
             }
             WorkerLoopWake::Fetch(Some(completion)) => {
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_worker_fetch_completion(scope, &state, completion);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    completion,
+                    drain_worker_fetch_completion,
+                );
             }
             WorkerLoopWake::Fetch(None)
                 if nearest_timer.is_none()
@@ -2967,13 +2921,13 @@ async fn worker_main(
                 // Fetch sender dropped, but other work may still be pending.
             }
             WorkerLoopWake::Xhr(Some(completion)) => {
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_worker_xhr_completion(scope, &state, completion);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    completion,
+                    drain_worker_xhr_completion,
+                );
             }
             WorkerLoopWake::Xhr(None)
                 if nearest_timer.is_none()
@@ -2989,13 +2943,13 @@ async fn worker_main(
                 // XHR sender dropped, but other work may still be pending.
             }
             WorkerLoopWake::WebCrypto(Some(completion)) => {
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_worker_webcrypto_completion(scope, &state, completion);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    completion,
+                    drain_worker_webcrypto_completion,
+                );
             }
             WorkerLoopWake::WebCrypto(None)
                 if nearest_timer.is_none()
@@ -3011,13 +2965,13 @@ async fn worker_main(
                 // WebCrypto sender dropped, but other work may still be pending.
             }
             WorkerLoopWake::Opfs(Some(completion)) => {
-                let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                drain_worker_opfs_completion(scope, &state, completion);
-                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
+                run_worker_completion(
+                    worker_isolate.worker_isolate_mut(),
+                    &context,
+                    &state,
+                    completion,
+                    drain_worker_opfs_completion,
+                );
             }
             WorkerLoopWake::Opfs(None)
                 if nearest_timer.is_none()
@@ -3032,111 +2986,77 @@ async fn worker_main(
             WorkerLoopWake::Opfs(None) => {
                 // OPFS sender dropped, but other work may still be pending.
             }
-            WorkerLoopWake::ModuleGraphFetch(Some(completion)) => {
+            WorkerLoopWake::ModuleCompletion(Some(completion)) => {
                 let (isolate, runtime_inspector) =
                     worker_isolate.worker_isolate_and_runtime_inspector();
                 let scope = pin!(v8::HandleScope::new(isolate));
                 let scope = &mut scope.init();
                 let ctx = v8::Local::new(scope, &context);
                 let scope = &mut v8::ContextScope::new(scope, ctx);
-                let global = ctx.global(scope);
-                if let Some(outcome) = complete_worker_module_graph_fetch(scope, &completion) {
-                    for violation in completion.csp_violations() {
-                        let loader = state.borrow().loader.clone();
-                        dispatch_worker_csp_violation_event(scope, &loader, violation);
-                    }
-                    let resume =
-                        resume_worker_module_trees(scope, pending_module_bootstrap.as_deref_mut());
-                    flush_worker_module_fetches(scope, &state, &module_graph_fetch_tx);
-                    if outcome.bootstrap_client
-                        && let Ok(source) = completion.result()
-                        && let Some(resource) = source.resource().cloned()
-                    {
-                        report_service_worker_module_script_resource(&state, resource);
-                    }
-                    if let Some(resume) = resume {
-                        match resume {
-                            WorkerModuleBootstrapResume::Complete => {
-                                pending_module_bootstrap = None;
-                                bootstrap_completion
-                                    .mark_success(worker_bootstrap_success(scope, global, &state));
-                                perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                                drain_worker_dynamic_module_imports(
-                                    scope,
-                                    &state,
-                                    &module_graph_fetch_tx,
+                let mut bootstrap_finished = false;
+                let mut bootstrap_failed = false;
+                run_worker_task_with_admission(scope, closing, |scope| {
+                    let resume = match completion {
+                        WorkerModuleCompletion::GraphFetch(completion) => {
+                            let Some(outcome) =
+                                complete_worker_module_graph_fetch(scope, &completion)
+                            else {
+                                let result_summary = completion
+                                    .result()
+                                    .map(|source| {
+                                        format!(
+                                            "ok final_url={} bytes={}",
+                                            source.final_url(),
+                                            source.source().len()
+                                        )
+                                    })
+                                    .unwrap_or_else(|error| format!("error {}", error.message));
+                                trace!(
+                                    url = %script_url,
+                                    fetch_id = completion.fetch_id(),
+                                    result = result_summary.as_str(),
+                                    "worker module graph fetch completion received without active job"
                                 );
-                                forward_worker_script_loaded(&runtime_inspector, &parent_tx);
+                                return false;
+                            };
+                            for violation in completion.csp_violations() {
+                                let loader = state.borrow().loader.clone();
+                                dispatch_worker_csp_violation_event(scope, &loader, violation);
                             }
-                            WorkerModuleBootstrapResume::WaitingEvaluation => {}
-                            WorkerModuleBootstrapResume::Failed(error) => {
-                                bootstrap_completion.report_failure(
-                                    scope,
-                                    global,
-                                    *error,
-                                    &script_url,
-                                    WorkerErrorPhase::Bootstrap,
-                                    WorkerErrorSource::Runtime,
-                                    &parent_tx,
-                                );
-                                forward_worker_script_loaded(&runtime_inspector, &parent_tx);
-                                break;
+                            let resume = resume_worker_module_trees(
+                                scope,
+                                pending_module_bootstrap.as_deref_mut(),
+                            );
+                            flush_worker_module_fetches(scope, &state, &module_graph_fetch_tx);
+                            if outcome.bootstrap_client
+                                && let Ok(source) = completion.result()
+                                && let Some(resource) = source.resource().cloned()
+                            {
+                                report_service_worker_module_script_resource(&state, resource);
                             }
+                            resume
                         }
-                    }
-                    drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
-                } else {
-                    let result_summary = completion
-                        .result()
-                        .map(|source| {
-                            format!(
-                                "ok final_url={} bytes={}",
-                                source.final_url(),
-                                source.source().len()
-                            )
-                        })
-                        .unwrap_or_else(|error| format!("error {}", error.message));
-                    trace!(
-                        url = %script_url,
-                        fetch_id = completion.fetch_id(),
-                        result = result_summary.as_str(),
-                        "worker module graph fetch completion received without active job"
-                    );
-                }
-            }
-            WorkerLoopWake::ModuleGraphFetch(None) => {
-                // The worker thread owns the sender; None can only happen during teardown.
-            }
-            WorkerLoopWake::ModuleEvaluation(Some(completion)) => {
-                let (isolate, runtime_inspector) =
-                    worker_isolate.worker_isolate_and_runtime_inspector();
-                let scope = pin!(v8::HandleScope::new(isolate));
-                let scope = &mut scope.init();
-                let ctx = v8::Local::new(scope, &context);
-                let scope = &mut v8::ContextScope::new(scope, ctx);
-                let global = ctx.global(scope);
-                if resume_worker_dynamic_module_evaluation(scope, &completion) {
-                    drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
-                } else if pending_module_bootstrap.is_some() {
-                    let resume = pending_module_bootstrap
-                        .as_mut()
-                        .expect("checked pending module bootstrap")
-                        .resume_evaluation(scope, completion);
+                        WorkerModuleCompletion::Evaluation(completion) => {
+                            let Some(bootstrap) = pending_module_bootstrap.as_mut() else {
+                                trace!(
+                                    url = %script_url,
+                                    result = ?completion,
+                                    "worker module evaluation completion received without pending bootstrap"
+                                );
+                                return false;
+                            };
+                            Some(bootstrap.resume_evaluation(scope, completion))
+                        }
+                    };
+                    let global = ctx.global(scope);
                     match resume {
-                        WorkerModuleBootstrapResume::Complete => {
+                        Some(WorkerModuleBootstrapResume::Complete) => {
                             pending_module_bootstrap = None;
                             bootstrap_completion
                                 .mark_success(worker_bootstrap_success(scope, global, &state));
-                            perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(scope);
-                            drain_worker_dynamic_module_imports(
-                                scope,
-                                &state,
-                                &module_graph_fetch_tx,
-                            );
-                            forward_worker_script_loaded(&runtime_inspector, &parent_tx);
+                            bootstrap_finished = true;
                         }
-                        WorkerModuleBootstrapResume::WaitingEvaluation => {}
-                        WorkerModuleBootstrapResume::Failed(error) => {
+                        Some(WorkerModuleBootstrapResume::Failed(error)) => {
                             bootstrap_completion.report_failure(
                                 scope,
                                 global,
@@ -3146,33 +3066,31 @@ async fn worker_main(
                                 WorkerErrorSource::Runtime,
                                 &parent_tx,
                             );
-                            forward_worker_script_loaded(&runtime_inspector, &parent_tx);
-                            break;
+                            bootstrap_finished = true;
+                            bootstrap_failed = true;
                         }
+                        Some(WorkerModuleBootstrapResume::WaitingEvaluation) | None => {}
                     }
-                } else {
-                    trace!(
-                        url = %script_url,
-                        evaluation_id = completion.evaluation_id(),
-                        result = ?completion.result(),
-                        "worker module evaluation completion received without active job"
-                    );
+                    true
+                });
+                if bootstrap_finished {
+                    forward_worker_script_loaded(&runtime_inspector, &parent_tx);
+                }
+                if bootstrap_failed {
+                    break;
                 }
             }
-            WorkerLoopWake::ModuleEvaluation(None) => {
-                // The worker thread owns the sender; None can only happen during teardown.
+            WorkerLoopWake::ModuleCompletion(None) => {
+                // Both senders belong to this Worker and close during teardown.
             }
             WorkerLoopWake::WebSocket(Some(event)) => {
                 let scope = pin!(v8::HandleScope::new(worker_isolate.worker_isolate_mut()));
                 let scope = &mut scope.init();
                 let ctx = v8::Local::new(scope, &context);
                 let scope = &mut v8::ContextScope::new(scope, ctx);
-                if dispatch_worker_websocket_event(scope, &state, event) {
-                    perform_worker_microtask_checkpoint_and_report_pending_promise_rejections(
-                        scope,
-                    );
-                    drain_worker_dynamic_module_imports(scope, &state, &module_graph_fetch_tx);
-                }
+                run_worker_task(scope, |scope| {
+                    dispatch_worker_websocket_event(scope, &state, event)
+                });
             }
             WorkerLoopWake::WebSocket(None) => {
                 // The worker state owns the sender; None can only happen during teardown.
@@ -3187,25 +3105,26 @@ async fn worker_main(
                 fired_ids.push(i);
             }
         }
-        fired_ids.sort_by_key(|&idx| (active_timers[idx].next_fire, active_timers[idx].id));
-
-        // Fire ready callbacks by deadline. Under load, multiple worker timers
-        // can become ready before this loop wakes.
-        for &idx in &fired_ids {
+        fired_ids.sort_by_key(|&idx| {
             let timer = &active_timers[idx];
+            (timer.next_fire, timer.id.sequence())
+        });
+
+        // Fire ready callbacks by deadline. A callback or its microtasks
+        // can cancel another timer before it runs.
+        for &idx in &fired_ids {
+            if !state.borrow().callback_task_delivery_allowed() {
+                break;
+            }
+            let timer = &active_timers[idx];
+            if worker_timer_queues.is_cancelled(timer.id) {
+                continue;
+            }
             fire_timer_callback(
                 worker_isolate.worker_isolate_mut(),
                 timer,
                 &parent_tx,
                 &script_url,
-            );
-        }
-        if !fired_ids.is_empty() {
-            drain_worker_dynamic_module_imports_for_context(
-                worker_isolate.worker_isolate_mut(),
-                &context,
-                &state,
-                &module_graph_fetch_tx,
             );
         }
 
@@ -3227,11 +3146,6 @@ async fn worker_main(
             worker_isolate.worker_runtime_inspector(),
             &parent_tx,
         );
-
-        if state.borrow().closed {
-            trace!(url = %script_url, "worker closed via self.close()");
-            break;
-        }
     }
 
     // ── Cleanup ────────────────────────────────────────────────────────────
@@ -3350,7 +3264,7 @@ fn evaluate_worker_bootstrap_script(
     module_static_import_initiator_url: Option<url::Url>,
     module_credentials_mode: RequestCredentialsMode,
     referrer_policy: Option<String>,
-    module_evaluation_tx: mpsc::UnboundedSender<WorkerModuleEvaluationCompletion>,
+    module_evaluation_tx: mpsc::UnboundedSender<WorkerBootstrapEvaluationResult>,
 ) -> WorkerBootstrapStart {
     match script_kind {
         WorkerScriptKind::Classic => match script_source.text_source() {

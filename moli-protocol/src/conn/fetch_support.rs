@@ -16,9 +16,9 @@ use moli_cookie_jar::StoredCookieQueryReport;
 use moli_core::page::{
     SubresourceInterceptionClasses, SubresourceNetworkRequestHandle, SubresourceResourceType,
 };
-use moli_core::runtime::DetachedParserScriptFetchContinuation;
 use moli_fetch::{
-    NetworkFetchResult, NetworkObservationJournal, RawResponse, ResponseHead, StreamingRawResponse,
+    InterceptedResponseKind, NetworkFetchResult, NetworkObservationJournal, RawResponse,
+    RequestHeaderOverride, RequestOverrides, ResponseHead, StreamingRawResponse,
     url_pattern_matches,
 };
 
@@ -203,10 +203,7 @@ impl PendingSubresourceFetchOwnerKind {
 pub struct PendingFetchNavigation {
     pub(crate) reserved_service_worker_client:
         Option<moli_core::runtime::RendererReservedServiceWorkerClient>,
-    pub(crate) interception: Option<(
-        moli_core::network::NavigationInterception,
-        moli_fetch::NetworkObservationJournal,
-    )>,
+    pub(crate) interception: Option<moli_core::network::NavigationInterception>,
     pub(crate) remaining_request_stages: Vec<PendingSubresourceFetchRequestStage>,
     pub(crate) redirected_request_id: Option<String>,
     /// Authentication restart budget for this logical navigation, independent of pause IDs.
@@ -219,6 +216,62 @@ pub struct PendingFetchNavigation {
     pub intercept_response: bool,
     pub response_stage_url_match_policy: ResponseStageUrlMatchPolicy,
     pub auth_required_blocked_intercepts: Vec<DevToolsNetworkInterceptId>,
+}
+
+impl PendingFetchNavigation {
+    pub(crate) fn apply_request_overrides(
+        &mut self,
+        url: Option<Url>,
+        method: Option<String>,
+        body: Option<bytes::Bytes>,
+        headers: Option<moli_fetch::RequestHeaders>,
+        temporary_headers: bool,
+    ) {
+        if url.is_none() && method.is_none() && body.is_none() && headers.is_none() {
+            return;
+        }
+        if let Some(executor) = self.interception.as_mut() {
+            let request = executor.request_mut();
+            let headers = headers.map(|headers| {
+                if temporary_headers {
+                    RequestHeaderOverride::CurrentRequest {
+                        headers,
+                        redirect_headers: request.redirect_headers().cloned(),
+                    }
+                } else {
+                    RequestHeaderOverride::RedirectChain(headers)
+                }
+            });
+            RequestOverrides {
+                url,
+                method,
+                body: body.map(Some),
+                headers,
+            }
+            .apply(request);
+            self.navigation.update_request_snapshot(request);
+            return;
+        }
+
+        let navigation = &mut self.navigation;
+        if let Some(url) = url {
+            navigation.requested_url = url;
+        }
+        if let Some(method) = method {
+            navigation.request_method = method;
+        }
+        if let Some(body) = body {
+            navigation.set_request_body_bytes(body);
+        }
+        if let Some(headers) = headers {
+            let previous = std::mem::replace(&mut navigation.request_headers, headers);
+            if temporary_headers {
+                navigation.redirect_headers.get_or_insert(previous);
+            } else {
+                navigation.redirect_headers = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -781,7 +834,7 @@ impl PausedDocumentTransfer {
         else {
             return Err(self);
         };
-        let (head, body, journal, progress) = match *body {
+        let (mut head, body, journal, progress) = match *body {
             DocumentBodySource::BufferedRaw {
                 response,
                 network_observation_journal,
@@ -838,37 +891,31 @@ impl PausedDocumentTransfer {
                 );
             }
         };
-        let response = if response_code.is_some() || !response_headers.is_empty() {
-            conn.prepare_synthetic_navigation_response(
-                self.document_navigation_token.as_ref(),
-                &self.navigation,
-                head.final_url,
-                response_code.unwrap_or(head.status),
-                if response_headers.is_empty() {
-                    head.headers
-                } else {
-                    response_headers
-                },
-                body,
-                head.request_cookie_report,
-                journal,
-                progress,
-            )
-        } else {
-            conn.prepare_captured_navigation_response(
-                self.document_navigation_token.as_ref(),
-                &self.navigation,
-                head,
-                body,
-                journal,
-                progress,
-            )
-        };
+        if let Some(status) = response_code {
+            head.status = status;
+            head.status_text = None;
+        }
+        let previous_headers = (!response_headers.is_empty())
+            .then(|| std::mem::replace(&mut head.headers, response_headers));
+        let response = conn.prepare_captured_navigation_response(
+            self.document_navigation_token.as_ref(),
+            &self.navigation,
+            head,
+            body,
+            journal,
+            progress,
+            previous_headers
+                .as_deref()
+                .map(|previous_headers| InterceptedResponseKind::Continue { previous_headers }),
+        );
         Ok(
-            crate::domains::fetch::PreparedFetchNavigationResponse::Captured(Box::new(
-                response.map(|response| {
-                    response.with_service_worker_client(self.reserved_service_worker_client.take())
-                }),
+            crate::domains::fetch::PreparedFetchNavigationResponse::Captured(response.map(
+                |response| {
+                    Box::new(
+                        response
+                            .with_service_worker_client(self.reserved_service_worker_client.take()),
+                    )
+                },
             )),
         )
     }
@@ -880,34 +927,33 @@ impl PausedDocumentTransfer {
         response_headers: Vec<(String, Vec<u8>)>,
         synthetic_body: CapturedBody,
     ) -> Result<super::PreparedCapturedNavigationResponse> {
-        let (url, request_cookie_report, body_progress_source) = match &self.state {
-            PausedDocumentTransferState::Available(PausedDocumentBody::Pending(body)) => (
-                self.navigation.requested_url.clone(),
-                body.request_cookie_report().cloned(),
-                body.body_progress_source(),
-            ),
+        let (mut head, body_progress_source) = match &self.state {
+            PausedDocumentTransferState::Available(PausedDocumentBody::Pending(body)) => {
+                (body.response_head(), body.body_progress_source())
+            }
             PausedDocumentTransferState::Available(PausedDocumentBody::ActiveBodyStream {
                 stream,
                 ..
-            }) => (
-                stream.response.final_url.clone(),
-                stream.response.request_cookie_report.clone(),
-                stream.body_progress_source.clone(),
-            ),
+            }) => (stream.response.head(), stream.body_progress_source.clone()),
             PausedDocumentTransferState::Reading(_) => {
                 anyhow::bail!("ResponseBodyReadInProgress");
             }
         };
-        conn.prepare_synthetic_navigation_response(
+        head.status = response_code;
+        head.status_text = None;
+        head.headers = response_headers;
+        head.cookie_set_reports.clear();
+        head.from_cache = false;
+        head.cache_state = Default::default();
+        head.negotiated_http_version = None;
+        conn.prepare_captured_navigation_response(
             self.document_navigation_token.as_ref(),
             &self.navigation,
-            url,
-            response_code,
-            response_headers,
+            head,
             synthetic_body,
-            request_cookie_report,
             NetworkObservationJournal::default(),
             body_progress_source,
+            Some(InterceptedResponseKind::Fulfill),
         )
         .map(|response| {
             response.with_service_worker_client(self.reserved_service_worker_client.take())
@@ -1264,11 +1310,11 @@ impl DocumentBodySource {
         (source, body)
     }
 
-    pub(crate) fn request_cookie_report(&self) -> Option<&StoredCookieQueryReport> {
+    fn response_head(&self) -> ResponseHead {
         match self {
-            Self::BufferedRaw { response, .. } => response.request_cookie_report.as_ref(),
-            Self::StreamingRaw { response, .. } => response.request_cookie_report.as_ref(),
-            Self::CapturedRaw { head, .. } => head.request_cookie_report.as_ref(),
+            Self::BufferedRaw { response, .. } => response.head(),
+            Self::StreamingRaw { response, .. } => response.head(),
+            Self::CapturedRaw { head, .. } => head.clone(),
         }
     }
 
@@ -1419,7 +1465,12 @@ pub(crate) enum PendingSubresourceFetchResidence {
         page_owner: super::state::TargetPageResidenceIdentity,
         command_target: moli_core::page::PageDocumentCommandTarget,
     },
-    DetachedParserScript(DetachedParserScriptFetchContinuation),
+    NativeDocument {
+        owner: super::CommandOwnerScope,
+        source_document: moli_core::RendererDocumentLifecycleIdentity,
+        pause: moli_core::network::ResourceInterceptionPause,
+        body: Option<moli_core::network::ResourceInterceptionBody>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1462,23 +1513,42 @@ impl PendingSubresourceFetchRequest {
     pub(crate) fn source_document(&self) -> Option<moli_core::RendererDocumentLifecycleIdentity> {
         self.residence.source_document()
     }
-    pub(crate) fn detached_parser_script_fetch_continuation(
-        &self,
-    ) -> Option<&DetachedParserScriptFetchContinuation> {
-        self.residence.detached_parser_script_fetch_continuation()
-    }
 }
 
 impl PendingSubresourceFetchResidence {
-    pub(crate) fn observes_worker_network(&self) -> bool {
-        matches!(self, Self::Worker { .. })
-            || self
-                .document_command_target()
-                .is_some_and(|target| target.observes_worker_network())
+    pub(crate) fn update_native_interception_policy(
+        &self,
+        classes: moli_core::page::SubresourceInterceptionClasses,
+    ) -> bool {
+        if let Some(pause) = self.native_pause() {
+            pause.set_target_interception(classes);
+            return true;
+        }
+        self.document_command_target()
+            .is_some_and(|target| target.update_native_interception_policy(classes))
     }
+
+    pub(crate) fn matches_continue_source(
+        &self,
+        page_owner: Option<&super::TargetPageResidenceIdentity>,
+        source_document: Option<moli_core::RendererDocumentLifecycleIdentity>,
+    ) -> bool {
+        if let Self::NativeDocument {
+            source_document: actual,
+            ..
+        } = self
+        {
+            return source_document == Some(*actual);
+        }
+        self.page_owner() == page_owner
+            && source_document
+                .zip(self.source_document())
+                .is_none_or(|(expected, actual)| expected == actual)
+    }
+
     pub(crate) fn native_pause(&self) -> Option<&moli_core::network::ResourceInterceptionPause> {
         match self {
-            Self::Worker { pause, .. } => Some(pause),
+            Self::Worker { pause, .. } | Self::NativeDocument { pause, .. } => Some(pause),
             _ => None,
         }
     }
@@ -1486,7 +1556,9 @@ impl PendingSubresourceFetchResidence {
         &self,
     ) -> Option<&moli_core::network::ResourceInterceptionBody> {
         match self {
-            Self::Worker { body, pause, .. } => body.as_ref().or_else(|| pause.response_body()),
+            Self::Worker { body, pause, .. } | Self::NativeDocument { body, pause, .. } => {
+                body.as_ref().or_else(|| pause.response_body())
+            }
             _ => self.document_command_target()?.native_response_body(),
         }
     }
@@ -1501,9 +1573,9 @@ impl PendingSubresourceFetchResidence {
         command: moli_core::RendererPageCommand,
     ) -> anyhow::Result<moli_core::page::PendingResourceCommand> {
         match self {
-            Self::Worker { pause, .. } => Ok(moli_core::page::PendingResourceCommand::Network(
-                pause.dispatch(command),
-            )),
+            Self::Worker { pause, .. } | Self::NativeDocument { pause, .. } => Ok(
+                moli_core::page::PendingResourceCommand::Network(pause.dispatch(command)),
+            ),
             Self::Document { command_target, .. } => command_target.start_resource_command(command),
             _ => anyhow::bail!("RequestNotFound"),
         }
@@ -1516,7 +1588,9 @@ impl PendingSubresourceFetchResidence {
             Self::Document { command_target, .. } => {
                 *command_target = command_target.clone().with_response_body(body)
             }
-            Self::Worker { body: slot, .. } => *slot = Some(body),
+            Self::Worker { body: slot, .. } | Self::NativeDocument { body: slot, .. } => {
+                *slot = Some(body)
+            }
             _ => {}
         }
     }
@@ -1529,7 +1603,9 @@ impl PendingSubresourceFetchResidence {
             Self::Document { command_target, .. } => {
                 *command_target = command_target.clone().with_network_pause(pause)
             }
-            Self::Worker { pause: slot, .. } => *slot = pause,
+            Self::Worker { pause: slot, .. } | Self::NativeDocument { pause: slot, .. } => {
+                *slot = pause
+            }
             _ => {}
         }
     }
@@ -1540,7 +1616,7 @@ impl PendingSubresourceFetchResidence {
             | PendingSubresourceFetchResidence::Document {
                 page_owner: owner, ..
             } => Some(owner),
-            PendingSubresourceFetchResidence::DetachedParserScript(_)
+            PendingSubresourceFetchResidence::NativeDocument { .. }
             | PendingSubresourceFetchResidence::Worker { .. } => None,
         }
     }
@@ -1561,20 +1637,10 @@ impl PendingSubresourceFetchResidence {
             PendingSubresourceFetchResidence::Document { command_target, .. } => {
                 Some(command_target.document())
             }
+            Self::NativeDocument {
+                source_document, ..
+            } => Some(*source_document),
             _ => None,
-        }
-    }
-
-    pub(crate) fn detached_parser_script_fetch_continuation(
-        &self,
-    ) -> Option<&DetachedParserScriptFetchContinuation> {
-        match self {
-            PendingSubresourceFetchResidence::Worker { .. }
-            | PendingSubresourceFetchResidence::Page(_)
-            | PendingSubresourceFetchResidence::Document { .. } => None,
-            PendingSubresourceFetchResidence::DetachedParserScript(continuation) => {
-                Some(continuation)
-            }
         }
     }
 }

@@ -11,7 +11,7 @@ use taffy::{
     NodeId, Point, ResolveOrZero, RoundTree, RunMode, Size, SizingMode, SizingPurpose, Style,
     TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
     compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_leaf_layout_with_context, compute_root_layout, round_layout,
+    compute_leaf_layout_with_context, compute_root_layout, round_layout_with_scale_factor,
 };
 
 use crate::{
@@ -29,19 +29,19 @@ use crate::{
         VerticalStaticEdge, flex_main_axis_static_edge, physical_static_position_from_logical,
         resolve_absolute_axis_margins,
     },
-    replaced::{AvailableSpaceMargins, measure_replaced},
+    replaced::{AvailableSpaceMargins, ReplacedContext, measure_replaced},
     style::{InlineDirection, LayoutStyleView, resolve_stylo_calc_value},
     table::{compute_table_layout, is_table_root, is_table_structural, prepare_tables},
     world::InlineStaticPosition,
 };
 
+mod listbox;
 mod measurement;
-pub(crate) mod positioned_scope;
-pub(crate) use measurement::CompleteMeasureCache;
+pub(crate) mod relayout_scope;
 use measurement::FullMeasurementTree;
+pub(crate) use measurement::{CompleteMeasureCache, MeasuredSizes};
 
-/// Prepared numeric relationships are indexed by the current construction
-/// boxes. Scrollbar feedback changes geometry without changing these links.
+/// Prepared numeric relationships indexed by the current construction boxes.
 #[derive(Debug)]
 pub(crate) struct NumericTree {
     box_count: usize,
@@ -56,115 +56,59 @@ impl NumericTree {
     pub(crate) fn covers(&self, box_count: usize) -> bool {
         self.box_count == box_count
     }
+
+    pub(crate) fn positioned_static_placeholders(&self) -> impl Iterator<Item = LayoutBoxId> + '_ {
+        self.positioned_static_sources
+            .iter()
+            .filter_map(|source| match *source {
+                PositionedStaticSource::BlockPlaceholder { placeholder, .. } => Some(placeholder),
+                PositionedStaticSource::FlexContainer { .. } => None,
+            })
+    }
+}
+
+/// Numeric cache policy for layout from the viewport root.
+pub(crate) enum DocumentLayoutMode {
+    Fresh,
+    Retained { invalidated: Vec<LayoutBoxId> },
 }
 
 pub(crate) struct PreparedWorldLayout {
     pub(crate) tree: NumericTree,
     pub(crate) reused_tree: bool,
     outside_list_markers: Vec<LayoutBoxId>,
-    // Post-layout adapters change box geometry before the next feedback pass.
-    numeric_unrounded_layouts: Vec<Layout>,
-    numeric_storage_revision: u64,
-    feedback_invalidation_marks: Vec<bool>,
-    feedback_invalidation_worklist: Vec<LayoutBoxId>,
 }
 
 impl PreparedWorldLayout {
-    fn restore_numeric_geometry<N>(&self, world: &mut LayoutWorld<N>)
-    where
-        N: Copy + Debug + Eq + Hash,
-    {
-        if self.numeric_unrounded_layouts.is_empty() {
-            return;
-        }
-        assert_eq!(
-            self.numeric_unrounded_layouts.len(),
-            world.boxes.len(),
-            "numeric feedback must not allocate layout boxes"
-        );
-        assert_eq!(
-            self.numeric_storage_revision,
-            world.boxes.storage_revision(),
-            "numeric feedback must preserve the working storage order"
-        );
-        for (layout_box, layout) in world
-            .boxes
-            .values_mut()
-            .zip(self.numeric_unrounded_layouts.iter().copied())
-        {
-            layout_box.unrounded_layout = layout;
-        }
-    }
-
-    fn capture_numeric_geometry<N>(&mut self, world: &LayoutWorld<N>)
-    where
-        N: Copy + Debug + Eq + Hash,
-    {
-        self.numeric_storage_revision = world.boxes.storage_revision();
-        self.numeric_unrounded_layouts.clear();
-        self.numeric_unrounded_layouts.extend(
-            world
-                .boxes
-                .values()
-                .map(|layout_box| layout_box.unrounded_layout),
-        );
-    }
-
-    /// Clears only the cache entries on changed boxes and their
-    /// numeric ancestors. The reusable mark table makes this proportional to
-    /// the affected paths rather than to every box in the document.
-    ///
-    /// Taffy's next compute still starts at the viewport root, as its public
-    /// API requires, but siblings outside these paths retain their cached
-    /// `LayoutOutput`. Thus a second scrollbar-feedback iteration is a local
-    /// corrective relayout in cost and invalidation scope, not a second full
-    /// document layout.
+    /// Clear cached layout for changed boxes and their numeric ancestors.
     pub(crate) fn invalidate_cached_layout_paths<N>(
-        &mut self,
+        &self,
         world: &mut LayoutWorld<N>,
         changed_boxes: &[LayoutBoxId],
-        viewport_changed: bool,
-    ) -> usize
-    where
+    ) where
         N: Copy + Debug + Eq + Hash,
     {
-        assert!(self.feedback_invalidation_worklist.is_empty());
-        self.feedback_invalidation_marks
-            .resize(world.boxes.len(), false);
-        if viewport_changed {
-            self.feedback_invalidation_worklist.push(world.root);
+        if changed_boxes.is_empty() {
+            return;
         }
-        self.feedback_invalidation_worklist
-            .extend(changed_boxes.iter().copied());
-
-        let mut invalidated = Vec::new();
-        while let Some(id) = self.feedback_invalidation_worklist.pop() {
+        let mut visited = vec![false; world.boxes.len()];
+        let mut worklist = changed_boxes.to_vec();
+        while let Some(id) = worklist.pop() {
             let index = world.boxes.index_of(id);
-            if std::mem::replace(&mut self.feedback_invalidation_marks[index], true) {
+            if std::mem::replace(&mut visited[index], true) {
                 continue;
             }
-            invalidated.push(index);
             world.clear_layout_caches(id);
-            if let Some(parent) = world.boxes[id].layout_parent {
-                self.feedback_invalidation_worklist.push(parent);
-            }
+            worklist.extend(world.boxes[id].layout_parent);
         }
-        if viewport_changed || !changed_boxes.is_empty() {
-            world.viewport_layout.cache.clear();
-            if let Some(layout) = world.fixed_viewport_layout.as_deref_mut() {
-                layout.cache.clear();
-            }
+        world.viewport_layout.cache.clear();
+        if let Some(layout) = world.fixed_viewport_layout.as_deref_mut() {
+            layout.cache.clear();
         }
-        for &index in &invalidated {
-            self.feedback_invalidation_marks[index] = false;
-        }
-        invalidated.len()
     }
 }
 
-/// Builds the stable numeric tree once for the entire scrollbar feedback
-/// transaction. In particular, static-position placeholders and table
-/// topology must not be recreated for every automatic-scrollbar iteration.
+/// Builds the stable numeric tree for all solves of this box tree.
 pub(crate) fn prepare_world_layout<N>(
     world: &mut LayoutWorld<N>,
     viewport: PaintViewport,
@@ -184,64 +128,97 @@ where
             .as_ref()
             .is_some_and(|tree| tree.overflow.is_some());
 
-    world.resolved_grid_tracks.clear();
-    world.native_grid_details.clear();
-    if !reuse_numeric_layout {
-        world.clear_all_layout_caches();
-    }
+    reset_numeric_caches(world, reuse_numeric_layout);
     let mut outside_list_markers = Vec::new();
     for (id, layout_box) in world.boxes.keyed_mut() {
-        if !reuse_numeric_layout {
-            layout_box.unrounded_layout = Layout::with_order(0);
-        }
+        reset_box_geometry(layout_box, reuse_numeric_layout, preserve_final_layout);
         if layout_box.outside_list_marker {
             outside_list_markers.push(id);
         }
-        if !preserve_final_layout {
-            layout_box.final_layout = Layout::with_order(0);
-        }
-        layout_box.inline_static_position = None;
-        if !reused_tree {
-            layout_box.layout_parent = None;
-            layout_box.layout_children.clear();
-            layout_box.positioned_containing_block = None;
-        }
     }
 
-    world.viewport_layout.cache.clear();
-    world.viewport_layout.unrounded_layout = Layout::with_order(0);
     let tree = if let Some(tree) = retained_tree {
         tree
     } else {
         world.table_structures.clear();
-        world.viewport_layout.children.clear();
-        world.fixed_viewport_layout = None;
-        let (positioned_static_sources, table_roots) =
-            prepare_layout_tree(world, separate_fixed_viewport);
-        validate_numeric_depth(world)?;
-        NumericTree {
-            box_count: world.boxes.len(),
-            separate_fixed_viewport,
-            positioned_static_sources,
-            table_roots,
-            overflow: None,
-            overflow_dirty: std::collections::HashSet::new(),
-        }
+        rebuild_numeric_tree(world, separate_fixed_viewport)?
     };
-    if let Some(layout) = &mut world.fixed_viewport_layout {
-        layout.cache.clear();
-        layout.unrounded_layout = Layout::with_order(0);
-    }
     update_viewport_layout_styles(world, viewport);
     prepare_tables(world, &tree.table_roots);
     Ok(PreparedWorldLayout {
         tree,
         reused_tree,
         outside_list_markers,
-        numeric_unrounded_layouts: Vec::new(),
-        numeric_storage_revision: world.boxes.storage_revision(),
-        feedback_invalidation_marks: vec![false; world.boxes.len()],
-        feedback_invalidation_worklist: Vec::new(),
+    })
+}
+
+fn reset_numeric_caches<N: Copy + Debug + Eq + Hash>(
+    world: &mut LayoutWorld<N>,
+    reuse_numeric_layout: bool,
+) {
+    world.grid_layout_outputs.clear();
+    world.native_grid_details.clear();
+    if !reuse_numeric_layout {
+        world.clear_all_layout_caches();
+    }
+    for viewport in std::iter::once(&mut world.viewport_layout)
+        .chain(world.fixed_viewport_layout.as_deref_mut())
+    {
+        viewport.cache.clear();
+        viewport.unrounded_layout = Layout::with_order(0);
+    }
+}
+
+fn reset_box_geometry<N>(
+    layout_box: &mut crate::LayoutBox<N>,
+    preserve_unrounded: bool,
+    preserve_final: bool,
+) {
+    if !preserve_unrounded {
+        layout_box.unrounded_layout = Layout::with_order(0);
+    }
+    if !preserve_final {
+        layout_box.final_layout = Layout::with_order(0);
+    }
+    layout_box.inline_static_position = None;
+}
+
+/// Discard the first solve's numeric results while keeping its prepared inputs,
+/// including the half-width layout borders already resolved for tables.
+pub(crate) fn reset_full_numeric_layout<N: Copy + Debug + Eq + Hash>(world: &mut LayoutWorld<N>) {
+    reset_numeric_caches(world, false);
+    for layout_box in world.boxes.values_mut() {
+        reset_box_geometry(layout_box, false, false);
+        if let Some(inline) = &mut layout_box.inline_layout {
+            inline.prepare_for_retention(false);
+            inline.content_widths = InlineContentWidthsMemo::default();
+        }
+    }
+}
+
+/// Reconstruct numeric links and static-position placeholders while leaving
+/// geometry and caches to the caller.
+fn rebuild_numeric_tree<N: Copy + Debug + Eq + Hash>(
+    world: &mut LayoutWorld<N>,
+    separate_fixed_viewport: bool,
+) -> Result<NumericTree, LayoutError> {
+    for layout_box in world.boxes.values_mut() {
+        layout_box.layout_parent = None;
+        layout_box.layout_children.clear();
+        layout_box.positioned_containing_block = None;
+    }
+    world.viewport_layout.children.clear();
+    world.fixed_viewport_layout = None;
+    let (positioned_static_sources, table_roots) =
+        prepare_layout_tree(world, separate_fixed_viewport);
+    validate_numeric_depth(world)?;
+    Ok(NumericTree {
+        box_count: world.boxes.len(),
+        separate_fixed_viewport,
+        positioned_static_sources,
+        table_roots,
+        overflow: None,
+        overflow_dirty: std::collections::HashSet::new(),
     })
 }
 
@@ -270,16 +247,13 @@ fn update_viewport_layout_styles<N>(world: &mut LayoutWorld<N>, viewport: PaintV
 where
     N: Copy + Debug + Eq + Hash,
 {
-    world.viewport_layout.style = viewport_layout_style(
-        (viewport.css_width, viewport.css_height),
-        world.viewport_scroll_policy.scrollbar_layout_insets(),
-    );
+    world.viewport_layout.style = viewport_layout_style((viewport.css_width, viewport.css_height));
     if let Some(layout) = world.fixed_viewport_layout.as_deref_mut() {
-        layout.style = viewport_layout_style(viewport.frame_size(), taffy::Rect::ZERO);
+        layout.style = viewport_layout_style(viewport.frame_size());
     }
 }
 
-fn viewport_layout_style((width, height): (u32, u32), insets: taffy::Rect<f32>) -> Style<Atom> {
+fn viewport_layout_style((width, height): (u32, u32)) -> Style<Atom> {
     let size = Size {
         width: Dimension::length(width as f32),
         height: Dimension::length(height as f32),
@@ -290,38 +264,23 @@ fn viewport_layout_style((width, height): (u32, u32), insets: taffy::Rect<f32>) 
         size,
         min_size: size.map(Into::into),
         max_size: size.map(Into::into),
-        // A non-painted border keeps both in-flow and positioned boxes inside
-        // the scrollbar gutters. Positioned boxes include padding in their
-        // containing block, so padding would extend them under the bars.
-        border: taffy::Rect {
-            left: taffy::LengthPercentage::length(insets.left),
-            right: taffy::LengthPercentage::length(insets.right),
-            top: taffy::LengthPercentage::length(insets.top),
-            bottom: taffy::LengthPercentage::length(insets.bottom),
-        },
         ..Style::default()
     }
 }
 
-/// Computes one numeric scrollbar-feedback iteration over the prepared tree.
-///
-/// Post-layout adapters mutate `unrounded_layout`. Before another iteration,
-/// restore the Taffy-owned geometry captured immediately after the preceding
-/// root computation. Cache-hit subtrees then retain valid local geometry,
-/// while invalidated ancestors can safely reposition them. This is the same
-/// local-relayout boundary Blink uses when a box's scrollbar state changes.
-pub(crate) fn compute_prepared_world_layout<N>(
+pub(crate) fn compute_full_numeric_layout<N: Copy + Debug + Eq + Hash>(
     world: &mut LayoutWorld<N>,
     viewport: PaintViewport,
-    prepared: &mut PreparedWorldLayout,
-) -> Vec<LayoutBoxId>
-where
-    N: Copy + Debug + Eq + Hash,
-{
-    if !prepared.numeric_unrounded_layouts.is_empty() {
-        prepared.restore_numeric_geometry(world);
-    }
-    world.begin_numeric_layout_tracking();
+    prepared: &PreparedWorldLayout,
+) {
+    compute_numeric_layout(world, viewport);
+    finish_numeric_layout(world, viewport, prepared);
+}
+
+fn compute_numeric_layout<N: Copy + Debug + Eq + Hash>(
+    world: &mut LayoutWorld<N>,
+    viewport: PaintViewport,
+) {
     update_viewport_layout_styles(world, viewport);
 
     let root = world.viewport_taffy_node();
@@ -348,18 +307,22 @@ where
             },
         );
     }
-    // The in-place geometry is ready for the first pass. Preserve the
-    // computed result only when scrollbar feedback can schedule another pass.
-    if !world.environment.scrollbars_hidden {
-        prepared.capture_numeric_geometry(world);
-    }
+}
+
+fn finish_numeric_layout<N: Copy + Debug + Eq + Hash>(
+    world: &mut LayoutWorld<N>,
+    viewport: PaintViewport,
+    prepared: &PreparedWorldLayout,
+) {
     physicalize_vertical_block_flow(world);
     finish_positioned_static_layout(world, viewport, &prepared.tree.positioned_static_sources);
     finish_inline_positioned_layout(world, viewport, None);
     finish_form_control_contents(world);
     finish_outside_list_markers(world, &prepared.outside_list_markers);
+    let root = world.viewport_taffy_node();
     round_layout_to_css_subpixels(world, root);
-    if let Some(fixed_root) = fixed_root {
+    if world.fixed_viewport_layout.is_some() {
+        let fixed_root = world.fixed_viewport_taffy_node();
         round_layout_to_css_subpixels(world, fixed_root);
     }
     // Outside markers deliberately are not numeric children of the list item,
@@ -369,7 +332,6 @@ where
     for &marker in &prepared.outside_list_markers {
         round_layout_to_css_subpixels(world, marker.to_taffy());
     }
-    world.finish_numeric_layout_tracking()
 }
 
 /// Converts Taffy's horizontal block anchors into the physical edges used by
@@ -399,17 +361,12 @@ where
         }
 
         let parent_layout = parent_box.unrounded_layout;
-        let scrollbar = world.get_scrollbar_insets(parent.to_taffy());
-        let content_left = parent_layout.border.left + parent_layout.padding.left + scrollbar.left;
-        let content_right = parent_layout.size.width
-            - parent_layout.border.right
-            - parent_layout.padding.right
-            - scrollbar.right;
-        let content_top = parent_layout.border.top + parent_layout.padding.top + scrollbar.top;
-        let content_bottom = parent_layout.size.height
-            - parent_layout.border.bottom
-            - parent_layout.padding.bottom
-            - scrollbar.bottom;
+        let content_left = parent_layout.border.left + parent_layout.padding.left;
+        let content_right =
+            parent_layout.size.width - parent_layout.border.right - parent_layout.padding.right;
+        let content_top = parent_layout.border.top + parent_layout.padding.top;
+        let content_bottom =
+            parent_layout.size.height - parent_layout.border.bottom - parent_layout.padding.bottom;
         let direction = parent_box.style.direction();
         let taffy_anchored_right = parent_box.style.numeric().direction() == taffy::Direction::Rtl;
 
@@ -474,84 +431,9 @@ where
     }
 }
 
-/// Quantize final browser geometry without teaching Taffy about CSS layout
-/// units. Taffy's public rounding pass operates on an abstract integer grid;
-/// this adapter presents one CSS pixel as 64 such units and converts the
-/// result back at the ownership boundary.
+/// Quantize final browser geometry to CSS layout subpixels.
 fn round_layout_to_css_subpixels(tree: &mut impl RoundTree, root: NodeId) {
-    let mut scaled = CssSubpixelRoundTree { tree };
-    round_layout(&mut scaled, root);
-}
-
-struct CssSubpixelRoundTree<'a, Tree>
-where
-    Tree: RoundTree + ?Sized,
-{
-    tree: &'a mut Tree,
-}
-
-impl<Tree> TraversePartialTree for CssSubpixelRoundTree<'_, Tree>
-where
-    Tree: RoundTree + ?Sized,
-{
-    type ChildIter<'a>
-        = Tree::ChildIter<'a>
-    where
-        Self: 'a;
-
-    fn child_ids(&self, parent_node_id: NodeId) -> Self::ChildIter<'_> {
-        self.tree.child_ids(parent_node_id)
-    }
-
-    fn child_count(&self, parent_node_id: NodeId) -> usize {
-        self.tree.child_count(parent_node_id)
-    }
-
-    fn get_child_id(&self, parent_node_id: NodeId, child_index: usize) -> NodeId {
-        self.tree.get_child_id(parent_node_id, child_index)
-    }
-}
-
-impl<Tree> TraverseTree for CssSubpixelRoundTree<'_, Tree> where Tree: RoundTree + ?Sized {}
-
-impl<Tree> RoundTree for CssSubpixelRoundTree<'_, Tree>
-where
-    Tree: RoundTree + ?Sized,
-{
-    fn is_out_of_flow(&self, node: NodeId) -> bool {
-        self.tree.is_out_of_flow(node)
-    }
-    fn hoisted_child_count(&self, node: NodeId) -> usize {
-        self.tree.hoisted_child_count(node)
-    }
-    fn get_hoisted_child_id(&self, node: NodeId, index: usize) -> NodeId {
-        self.tree.get_hoisted_child_id(node, index)
-    }
-
-    fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
-        scale_layout(
-            self.tree.get_unrounded_layout(node_id),
-            LAYOUT_SUBPIXELS_PER_CSS_PIXEL,
-        )
-    }
-
-    fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        let css_layout = scale_layout(*layout, 1.0 / LAYOUT_SUBPIXELS_PER_CSS_PIXEL);
-        self.tree.set_final_layout(node_id, &css_layout);
-    }
-}
-
-fn scale_layout(layout: Layout, factor: f32) -> Layout {
-    Layout {
-        location: layout.location.map(|value| value * factor),
-        size: layout.size.map(|value| value * factor),
-        scrollable_overflow_rect: layout.scrollable_overflow_rect.map(|value| value * factor),
-        scrollbar_size: layout.scrollbar_size.map(|value| value * factor),
-        border: layout.border.map(|value| value * factor),
-        padding: layout.padding.map(|value| value * factor),
-        margin: layout.margin.map(|value| value * factor),
-        ..layout
-    }
+    round_layout_with_scale_factor(tree, root, LAYOUT_SUBPIXELS_PER_CSS_PIXEL);
 }
 
 fn prepare_layout_tree<N>(
@@ -790,15 +672,16 @@ where
     N: Copy + Debug + Eq + Hash,
 {
     let parent = &world.boxes[parent];
-    !parent.inline_formatting_context
-        && !parent.style.display().is_flex_container()
-        && !parent.style.display().is_grid_container()
-        && !matches!(
-            parent.kind,
-            LayoutBoxKind::TableWrapper
-                | LayoutBoxKind::InlineTableWrapper
-                | LayoutBoxKind::AnonymousTableWrapper
-        )
+    parent.is_select_listbox()
+        || (!parent.inline_formatting_context
+            && !parent.style.display().is_flex_container()
+            && !parent.style.display().is_grid_container()
+            && !matches!(
+                parent.kind,
+                LayoutBoxKind::TableWrapper
+                    | LayoutBoxKind::InlineTableWrapper
+                    | LayoutBoxKind::AnonymousTableWrapper
+            ))
 }
 
 fn box_is_effectively_floated<N>(world: &LayoutWorld<N>, id: LayoutBoxId) -> bool
@@ -924,31 +807,24 @@ where
 {
     let contents = world
         .boxes
-        .values()
-        .flat_map(|layout_box| layout_box.children.iter().copied().enumerate())
-        .filter(|(_, id)| {
-            world.boxes[*id].anonymous_reason
-                == Some(crate::LayoutAnonymousReason::FormControlContent)
-                && world.boxes[*id].kind == LayoutBoxKind::AnonymousBlock
+        .keyed()
+        .filter_map(|(id, layout_box)| {
+            (layout_box.anonymous_reason == Some(crate::LayoutAnonymousReason::FormControlContent)
+                && layout_box.kind == LayoutBoxKind::AnonymousBlock)
+                .then_some(id)
         })
         .collect::<Vec<_>>();
-    for (row, content) in contents {
+    for content in contents {
         let Some(control) = world.boxes[content].layout_parent else {
             continue;
         };
         let control_layout = world.boxes[control].unrounded_layout;
         let parent_writing_mode = world.boxes[control].style.writing_mode();
-        let listbox = world.boxes[control]
-            .element_semantics
-            .as_ref()
-            .is_some_and(crate::LayoutElementSemantics::is_select_listbox);
-        let inline_padding = if listbox { 2.0 } else { 0.0 };
-        let content_width = (control_layout.size.width
-            - control_layout.border.left
+        let x = control_layout.border.left + control_layout.padding.left;
+        let label_width = (control_layout.size.width
+            - x
             - control_layout.border.right
-            - control_layout.padding.left
-            - control_layout.padding.right
-            - 2.0 * inline_padding)
+            - control_layout.padding.right)
             .max(0.0);
         let inputs = LayoutInput {
             known_dimensions: Size::NONE,
@@ -957,12 +833,12 @@ where
                 height: true,
             },
             parent_size: Size {
-                width: Some(content_width),
+                width: Some(label_width),
                 height: None,
             },
             parent_writing_mode,
             available_space: Size {
-                width: AvailableSpace::Definite(content_width),
+                width: AvailableSpace::Definite(label_width),
                 height: AvailableSpace::MaxContent,
             },
             sizing_mode: SizingMode::InherentSize,
@@ -973,23 +849,14 @@ where
             vertical_margins_are_collapsible: Line::FALSE,
         };
         let output = world.compute_child_layout(content.to_taffy(), inputs);
-        let x = control_layout.border.left + control_layout.padding.left + inline_padding;
-        let y = if listbox {
-            let style = &world.boxes[control].style;
-            control_layout.border.top
-                + control_layout.padding.top
-                + row as f32
-                    * crate::form::select_row_height(style.font_size(), style.line_height())
-        } else {
-            ((control_layout.size.height - output.size.height) * 0.5)
-                .max(control_layout.border.top + control_layout.padding.top)
-        };
+        let y = ((control_layout.size.height - output.size.height) * 0.5)
+            .max(control_layout.border.top + control_layout.padding.top);
         world.set_inline_child_layout(
             content,
             Point { x, y },
             &output,
             world.boxes.index_of(content),
-            Some(content_width),
+            Some(label_width),
         );
     }
 }
@@ -1141,32 +1008,21 @@ where
     let container_box = &world.boxes[container];
     let child_box = &world.boxes[child];
     let container_layout = container_box.unrounded_layout;
-    let scrollbar = world.get_scrollbar_insets(container.to_taffy());
     let container_origin = unrounded_global_origin(world, container);
     let content_origin = Point {
-        x: container_origin.x
-            + container_layout.border.left
-            + scrollbar.left
-            + container_layout.padding.left,
-        y: container_origin.y
-            + container_layout.border.top
-            + scrollbar.top
-            + container_layout.padding.top,
+        x: container_origin.x + container_layout.border.left + container_layout.padding.left,
+        y: container_origin.y + container_layout.border.top + container_layout.padding.top,
     };
     let content_size = Size {
         width: (container_layout.size.width
             - container_layout.border.left
             - container_layout.border.right
-            - scrollbar.left
-            - scrollbar.right
             - container_layout.padding.left
             - container_layout.padding.right)
             .max(0.0),
         height: (container_layout.size.height
             - container_layout.border.top
             - container_layout.border.bottom
-            - scrollbar.top
-            - scrollbar.bottom
             - container_layout.padding.top
             - container_layout.padding.bottom)
             .max(0.0),
@@ -1671,12 +1527,11 @@ fn layout_inline_absolute_child<N>(
             bottom.map(|bottom| area_height - final_size.height - bottom - resolved_margin.bottom)
         })
         .unwrap_or(static_position.y + resolved_margin.top);
-    let scrollbar_size = world.get_scrollbar_insets(child.to_taffy()).sum_axes();
     world.boxes[child].unrounded_layout = Layout {
         order: 0,
         size: final_size,
         scrollable_overflow_rect: output.scrollable_overflow_rect,
-        scrollbar_size,
+        scrollbar_size: Size::ZERO,
         location: Point {
             x: area.origin.x + x - numeric_parent_origin.x,
             y: area.origin.y + y - numeric_parent_origin.y,
@@ -1768,23 +1623,6 @@ where
         }
     }
 
-    fn get_scrollbar_insets(&self, node_id: NodeId) -> taffy::Rect<f32> {
-        if self.is_viewport_taffy_node(node_id) {
-            // The synthetic viewport expresses its gutters as non-painted
-            // borders so fixed positioning shares the reduced initial
-            // containing block. Do not reserve them again as scrollbars.
-            return taffy::Rect::ZERO;
-        }
-        let id = LayoutBoxId::from_taffy(node_id);
-        if id == self.root || self.is_viewport_defining_body(id) {
-            // Root gutters belong to the synthetic viewport. A defining
-            // body's authored overflow has transferred to that same policy.
-            taffy::Rect::ZERO
-        } else {
-            self.boxes[id].style.scrollbar_layout_insets(false)
-        }
-    }
-
     fn get_parent_writing_mode(&self, node_id: NodeId) -> taffy::WritingMode {
         if self.is_viewport_taffy_node(node_id) {
             return self.get_writing_mode(node_id);
@@ -1822,6 +1660,31 @@ where
     }
 
     fn compute_child_layout(&mut self, node_id: NodeId, inputs: LayoutInput) -> LayoutOutput {
+        self.compute_child_layout_with_measurements(node_id, inputs, None)
+    }
+
+    fn compute_child_size(
+        &mut self,
+        node_id: NodeId,
+        inputs: LayoutInput,
+    ) -> taffy::IntrinsicSizeResult {
+        // Intrinsic requests consume size and provenance even when called
+        // from a layout that needs a baseline.
+        self.with_baseline_measurement(false, |world| {
+            world
+                .compute_child_layout(node_id, inputs)
+                .into_intrinsic_size_result()
+        })
+    }
+}
+
+impl<N: Copy + Debug + Eq + Hash> LayoutWorld<N> {
+    pub(crate) fn compute_child_layout_with_measurements(
+        &mut self,
+        node_id: NodeId,
+        inputs: LayoutInput,
+        measured_sizes: Option<&mut MeasuredSizes>,
+    ) -> LayoutOutput {
         // Float parents own horizontal margin subtraction in both the Taffy
         // block path and Moli's Parley IFC path. The generic intrinsic
         // resolver follows Taffy's ordinary child-input contract and subtracts
@@ -1870,6 +1733,10 @@ where
         if self.should_hide(node_id, inputs) {
             return compute_hidden_layout(self, node_id);
         }
+        if measured_sizes.is_some() {
+            // A cached result cannot replay the writes of its descendants.
+            return self.compute_child_layout_uncached(node_id, inputs, None, measured_sizes);
+        }
         let id = LayoutBoxId::from_taffy(node_id);
         let layout_box = &self.boxes[id];
         if inputs.run_mode == RunMode::ComputeSize
@@ -1888,7 +1755,7 @@ where
             {
                 return output;
             }
-            let output = self.compute_child_layout_uncached(node_id, inputs, None);
+            let output = self.compute_child_layout_uncached(node_id, inputs, None, None);
             self.boxes[id]
                 .table_measure_cache
                 .get_or_insert_with(Default::default)
@@ -1899,21 +1766,7 @@ where
             return self.compute_cached_complete_measurement(id, inputs);
         }
         compute_cached_layout(self, node_id, inputs, |world, node_id, inputs| {
-            world.compute_child_layout_uncached(node_id, inputs, None)
-        })
-    }
-
-    fn compute_child_size(
-        &mut self,
-        node_id: NodeId,
-        inputs: LayoutInput,
-    ) -> taffy::IntrinsicSizeResult {
-        // Intrinsic requests consume size and provenance even when called
-        // from a layout that needs a baseline.
-        self.with_baseline_measurement(false, |world| {
-            world
-                .compute_child_layout(node_id, inputs)
-                .into_intrinsic_size_result()
+            world.compute_child_layout_uncached(node_id, inputs, None, None)
         })
     }
 }
@@ -1950,9 +1803,7 @@ where
                 // the outer numeric rectangle, so final-layout stores are also
                 // first-class overflow dependencies.
                 self.record_numeric_layout_touch(id);
-                if self.positioned_layouts.is_some() {
-                    positioned_scope::observe_positioned_layout(self, id, *inputs, &output);
-                }
+                relayout_scope::observe_boundary_layout(self, id, inputs, &output);
             }
             self.numeric_cache_mut(id).store(inputs, output);
         }
@@ -2013,6 +1864,18 @@ where
         inputs: LayoutInput,
         block_context: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
+        self.compute_block_child_layout_with_measurements(node_id, inputs, block_context, None)
+    }
+}
+
+impl<N: Copy + Debug + Eq + Hash> LayoutWorld<N> {
+    fn compute_block_child_layout_with_measurements(
+        &mut self,
+        node_id: NodeId,
+        inputs: LayoutInput,
+        block_context: Option<&mut BlockContext<'_>>,
+        measured_sizes: Option<&mut MeasuredSizes>,
+    ) -> LayoutOutput {
         if self.should_hide(node_id, inputs) {
             return compute_hidden_layout(self, node_id);
         }
@@ -2024,10 +1887,15 @@ where
         // uncached until block sizing uses the dedicated size protocol end to
         // end; final layout remains cached below.
         if inputs.run_mode == RunMode::ComputeSize {
-            return self.compute_child_layout_uncached(node_id, inputs, block_context);
+            return self.compute_child_layout_uncached(
+                node_id,
+                inputs,
+                block_context,
+                measured_sizes,
+            );
         }
         compute_cached_layout(self, node_id, inputs, |world, node_id, inputs| {
-            world.compute_child_layout_uncached(node_id, inputs, block_context)
+            world.compute_child_layout_uncached(node_id, inputs, block_context, None)
         })
     }
 }
@@ -2090,23 +1958,18 @@ where
             // width as the used `grid-template-columns` inline size. Keep the
             // computed value until logical Grid constraints land in Taffy.
             && layout_box.style.uses_horizontal_writing_mode();
-        let resolved_grid_tracks = expose_to_cssom
-            .then(|| {
-                crate::grid::project_resolved_grid_tracks(
-                    &layout_box.style.numeric(),
-                    &detailed_grid_info,
-                )
-            })
-            .flatten();
+        let output = crate::grid::GridLayoutOutput::new(
+            &layout_box.style.numeric(),
+            &detailed_grid_info,
+            expose_to_cssom,
+        );
+        self.grid_layout_outputs.insert(id, output);
         // The native OOF pass needs these positions even when the browser's
         // CSSOM projection deliberately retains the computed track value.
         self.native_grid_details.insert(
             id,
             taffy::DetailedLayoutInfo::Grid(Box::new(detailed_grid_info)),
         );
-        if let Some(tracks) = resolved_grid_tracks {
-            self.resolved_grid_tracks.insert(id, tracks);
-        }
     }
 }
 
@@ -2154,12 +2017,16 @@ where
         &mut self,
         node_id: NodeId,
         inputs: LayoutInput,
+        measured_sizes: Option<&mut MeasuredSizes>,
     ) -> LayoutOutput {
         debug_assert_eq!(inputs.run_mode, RunMode::ComputeSize);
-        let outermost = self.complete_measurements.is_none();
-        self.complete_measurements.get_or_insert_default();
-        let output = self
-            .with_baseline_measurement(true, |world| world.compute_child_layout(node_id, inputs));
+        let outermost = measured_sizes.is_none() && self.complete_measurements.is_none();
+        if outermost {
+            self.complete_measurements = Some(Default::default());
+        }
+        let output = self.with_baseline_measurement(true, |world| {
+            world.compute_child_layout_with_measurements(node_id, inputs, measured_sizes)
+        });
         if outermost {
             self.complete_measurements = None;
         }
@@ -2172,7 +2039,7 @@ where
         inputs: LayoutInput,
     ) -> LayoutOutput {
         let Some(measurements) = &mut self.complete_measurements else {
-            return self.compute_child_layout_uncached(id.to_taffy(), inputs, None);
+            return self.compute_child_layout_uncached(id.to_taffy(), inputs, None, None);
         };
         if let Some(output) = measurements
             .get_mut(&id)
@@ -2181,7 +2048,7 @@ where
             return output;
         }
         // Calls with a live block context use compute_block_child_layout.
-        let output = self.compute_child_layout_uncached(id.to_taffy(), inputs, None);
+        let output = self.compute_child_layout_uncached(id.to_taffy(), inputs, None, None);
         self.complete_measurements
             .as_mut()
             .expect("complete measurement scope restored")
@@ -2216,12 +2083,14 @@ where
         node_id: NodeId,
         inputs: LayoutInput,
         block_context: Option<&mut BlockContext<'_>>,
+        measured_sizes: Option<&mut MeasuredSizes>,
     ) -> LayoutOutput {
         #[cfg(test)]
         {
             self.uncached_layout_calls += 1;
         }
-        let mut output = self.compute_child_layout_for_box(node_id, inputs, block_context);
+        let mut output =
+            self.compute_child_layout_for_box(node_id, inputs, block_context, measured_sizes);
         if inputs.run_mode == RunMode::PerformLayout {
             taffy::compute_oof_layout(self, node_id, &mut output);
         }
@@ -2233,16 +2102,20 @@ where
         node_id: NodeId,
         inputs: LayoutInput,
         block_context: Option<&mut BlockContext<'_>>,
+        measured_sizes: Option<&mut MeasuredSizes>,
     ) -> LayoutOutput {
         let id = LayoutBoxId::from_taffy(node_id);
         let layout_box = &self.boxes[id];
         let kind = layout_box.kind;
         let display = layout_box.style.display();
         let inline_formatting_context = layout_box.inline_formatting_context;
-        let is_replaced = layout_box.is_replaced();
-        if is_replaced {
+        if layout_box.is_select_listbox() {
+            return self.compute_listbox_layout(id, inputs);
+        }
+        if layout_box.is_replaced() {
             return self.compute_leaf(id, inputs);
         }
+        let needs_complete_measurement = self.measure_baselines || measured_sizes.is_some();
         let inputs = if let Some(axes) = layout_box.size_query_axes() {
             let contains_requested_axes = match inputs.axis {
                 taffy::RequestedAxis::Horizontal => axes.width,
@@ -2250,7 +2123,7 @@ where
                 taffy::RequestedAxis::Both => axes.width && axes.height,
             };
             if inputs.run_mode == RunMode::ComputeSize
-                && !self.measure_baselines
+                && !needs_complete_measurement
                 && inputs.sizing_purpose != SizingPurpose::Layout
                 && contains_requested_axes
             {
@@ -2262,14 +2135,19 @@ where
         };
 
         if inline_formatting_context {
-            return self.compute_inline_formatting_context(id, inputs, block_context);
+            return self.compute_inline_formatting_context(
+                id,
+                inputs,
+                block_context,
+                measured_sizes,
+            );
         }
 
-        if self.measure_baselines
+        if needs_complete_measurement
             && inputs.run_mode == RunMode::ComputeSize
             && !kind.is_table_wrapper()
         {
-            let mut tree = FullMeasurementTree(self);
+            let mut tree = FullMeasurementTree::new(self, measured_sizes);
             let full_inputs = LayoutInput {
                 run_mode: RunMode::PerformLayout,
                 ..inputs
@@ -2296,7 +2174,7 @@ where
         if kind.is_table_wrapper() {
             // Isolate temporary cell styles and percentage height bases.
             let outer_measurements = self.complete_measurements.take();
-            let output = compute_table_layout(self, id, inputs);
+            let output = compute_table_layout(self, id, inputs, measured_sizes);
             self.complete_measurements = outer_measurements;
             return output;
         }
@@ -2347,34 +2225,30 @@ where
         }
     }
 
-    fn compute_leaf(&mut self, id: LayoutBoxId, inputs: LayoutInput) -> LayoutOutput {
+    fn compute_replaced_size(
+        &self,
+        id: LayoutBoxId,
+        inputs: LayoutInput,
+        context: ReplacedContext,
+    ) -> Size<f32> {
         let layout_box = &self.boxes[id];
         let style = layout_box.style.numeric();
-        let text = layout_box.text.clone();
-        let font_size = layout_box.style.font_size();
-        let line_height = layout_box.style.line_height();
-        let writing_mode = layout_box.style.writing_mode();
-        let replaced_context = layout_box.replaced_context;
-        let resolved_aspect_ratio = layout_box.resolved_aspect_ratio();
-
-        if let Some(context) = replaced_context {
-            // In-flow block children and floats receive space after their
-            // horizontal margins. Grid's final item layout (including its
-            // two-axis abspos measurement) removes margins in both axes;
-            // its single-axis track contributions still include them.
-            // Atomic inlines use margin-inclusive space. Flex now removes
-            // margins before both measuring and laying out its children.
-            // Select by the actual parent algorithm: flex/grid items are also
-            // blockified and ignore their authored float.
-            let parent_is_grid = layout_box
-                .layout_parent
-                .is_some_and(|parent| self.boxes[parent].style.display().is_grid_container());
-            let parent_is_flex = layout_box
-                .layout_parent
-                .is_some_and(|parent| self.boxes[parent].style.display().is_flex_container());
-            let available_space_margins = if parent_is_flex
-                || (parent_is_grid && inputs.axis == taffy::RequestedAxis::Both)
-            {
+        // In-flow block children and floats receive space after their
+        // horizontal margins. Grid's final item layout (including its
+        // two-axis abspos measurement) removes margins in both axes;
+        // its single-axis track contributions still include them.
+        // Atomic inlines use margin-inclusive space. Flex now removes
+        // margins before both measuring and laying out its children.
+        // Select by the actual parent algorithm: flex/grid items are also
+        // blockified and ignore their authored float.
+        let parent_is_grid = layout_box
+            .layout_parent
+            .is_some_and(|parent| self.boxes[parent].style.display().is_grid_container());
+        let parent_is_flex = layout_box
+            .layout_parent
+            .is_some_and(|parent| self.boxes[parent].style.display().is_flex_container());
+        let available_space_margins =
+            if parent_is_flex || (parent_is_grid && inputs.axis == taffy::RequestedAxis::Both) {
                 AvailableSpaceMargins::Excluded
             } else if !style.position().is_out_of_flow()
                 && (box_is_effectively_floated(self, id)
@@ -2386,41 +2260,50 @@ where
             } else {
                 AvailableSpaceMargins::Included
             };
-            // `measure_replaced` is the complete CSS replaced-element sizing
-            // algorithm ported from Blitz: it resolves preferred/min/max
-            // sizes and returns a border-box size. Taffy's generic leaf
-            // helper instead expects a content-box measurement callback and
-            // adds CSS padding and borders itself. Routing the complete
-            // replaced result through that helper would therefore apply the
-            // box model twice (most visibly on padded form controls).
-            let size = measure_replaced(
-                inputs.known_dimensions,
-                inputs.parent_size,
-                inputs.available_space,
-                available_space_margins,
-                &context,
-                resolved_aspect_ratio,
-                &style,
-                writing_mode,
-                inputs.sizing_mode,
-                inputs.axis,
-            );
+        // `measure_replaced` is the complete CSS replaced-element sizing
+        // algorithm ported from Blitz: it resolves preferred/min/max
+        // sizes and returns a border-box size. Taffy's generic leaf
+        // helper instead expects a content-box measurement callback and
+        // adds CSS padding and borders itself. Routing the complete
+        // replaced result through that helper would therefore apply the
+        // box model twice (most visibly on padded form controls).
+        measure_replaced(
+            inputs.known_dimensions,
+            inputs.parent_size,
+            inputs.available_space,
+            available_space_margins,
+            &context,
+            layout_box.resolved_aspect_ratio(),
+            &style,
+            layout_box.style.writing_mode(),
+            inputs.sizing_mode,
+            inputs.axis,
+        )
+    }
+
+    fn compute_leaf(&mut self, id: LayoutBoxId, inputs: LayoutInput) -> LayoutOutput {
+        let layout_box = &self.boxes[id];
+        if let Some(context) = layout_box.replaced_context {
+            let size = self.compute_replaced_size(id, inputs, context);
             return LayoutOutput::from_sizes(size, size);
         }
 
-        let scrollbar_insets = self.get_scrollbar_insets(id.to_taffy());
-        let context = LeafLayoutContext::new(writing_mode, resolved_aspect_ratio, scrollbar_insets);
+        let context = LeafLayoutContext::new(
+            layout_box.style.writing_mode(),
+            layout_box.resolved_aspect_ratio(),
+            taffy::Rect::ZERO,
+        );
         compute_leaf_layout_with_context(
             inputs,
-            &style,
+            &layout_box.style.numeric(),
             context,
             resolve_stylo_calc_value,
             |known_dimensions, available_space| {
-                if let Some(text) = text.as_deref() {
+                if let Some(text) = layout_box.text.as_deref() {
                     measure_text(
                         text,
-                        font_size,
-                        line_height,
+                        layout_box.style.font_size(),
+                        layout_box.style.line_height(),
                         known_dimensions,
                         available_space,
                     )
@@ -2439,8 +2322,8 @@ where
         id: LayoutBoxId,
         inputs: LayoutInput,
         block_context: Option<&mut BlockContext<'_>>,
+        measured_sizes: Option<&mut MeasuredSizes>,
     ) -> LayoutOutput {
-        let scrollbar_insets = self.get_scrollbar_insets(id.to_taffy());
         let writing_mode = self.boxes[id].style.writing_mode();
         let resolved_aspect_ratio = self.boxes[id].resolved_aspect_ratio();
         let is_floated = box_is_effectively_floated(self, id);
@@ -2463,7 +2346,6 @@ where
             layout: inputs,
             writing_mode,
             resolved_aspect_ratio,
-            scrollbar_insets,
             display: self.boxes[id].style.display(),
             alignment,
             direction: self.boxes[id].style.direction(),
@@ -2517,17 +2399,23 @@ where
         let style = numeric.view();
         // The 0.15 leaf contract takes space after margins. Both the native
         // block parent and the IFC float parent already supply that space.
-        let leaf_inputs = inputs;
-        // The leaf adapter's size-only shortcut drops the line baselines.
-        // Only the adapter needs full measurement: the original inputs still
-        // keep Parley on its measurement path without final paint fragments.
-        let leaf_inputs = if self.measure_baselines && inputs.run_mode == RunMode::ComputeSize {
+        let needs_inline_child_sizes = measured_sizes.is_some()
+            && self.boxes[id]
+                .inline_layout
+                .as_ref()
+                .is_some_and(|context| !context.objects.is_empty());
+        // A fixed-size leaf can skip its measure callback. Baselines and
+        // inline child sizes need that callback, while the original inputs
+        // keep Parley on its measurement path.
+        let leaf_inputs = if (self.measure_baselines || needs_inline_child_sizes)
+            && inputs.run_mode == RunMode::ComputeSize
+        {
             LayoutInput {
                 run_mode: RunMode::PerformLayout,
-                ..leaf_inputs
+                ..inputs
             }
         } else {
-            leaf_inputs
+            inputs
         };
         let mut inline_context = self.boxes[id]
             .inline_layout
@@ -2544,7 +2432,8 @@ where
         }
         let mut content_widths = std::mem::take(&mut inline_context.content_widths);
         let mut measurement: Option<InlineMeasurement> = None;
-        let context = LeafLayoutContext::new(writing_mode, resolved_aspect_ratio, scrollbar_insets);
+        let context =
+            LeafLayoutContext::new(writing_mode, resolved_aspect_ratio, taffy::Rect::ZERO);
         let mut output = compute_leaf_layout_with_context(
             leaf_inputs,
             &style,
@@ -2554,7 +2443,7 @@ where
                 // Taffy's known dimensions describe the border box, while
                 // this callback measures Parley's content box. For fixed axes,
                 // use the content space already resolved by the leaf adapter
-                // so padding, borders and scrollbars do not widen line breaks.
+                // so padding and borders do not widen line breaks.
                 let known_dimensions = known_dimensions
                     .zip_map(available_space, |known, available| {
                         known.and_then(|_| available.into_option())
@@ -2572,6 +2461,7 @@ where
                     &mut content_widths,
                     is_floated,
                     block_context,
+                    measured_sizes,
                 );
                 let size = result.size;
                 measurement = Some(result);
@@ -2590,22 +2480,15 @@ where
             let border = style
                 .border()
                 .resolve_or_zero(inputs.parent_size.width, resolve_stylo_calc_value);
-            let content_box_height = (output.size.height
-                - padding.top
-                - padding.bottom
-                - border.top
-                - border.bottom
-                - scrollbar_insets.top
-                - scrollbar_insets.bottom)
-                .max(0.0);
+            let content_box_height =
+                (output.size.height - padding.top - padding.bottom - border.top - border.bottom)
+                    .max(0.0);
             let content_box_size = Size {
                 width: (output.size.width
                     - padding.left
                     - padding.right
                     - border.left
-                    - border.right
-                    - scrollbar_insets.left
-                    - scrollbar_insets.right)
+                    - border.right)
                     .max(0.0),
                 height: content_box_height,
             };
@@ -2614,13 +2497,8 @@ where
                 content_box_height - measurement.alignment_block_size,
             );
             measurement.translate_block_axis(block_offset);
-            output.block_content_end = Some(
-                measurement.alignment_block_size
-                    + padding.top
-                    + border.top
-                    + scrollbar_insets.top
-                    + block_offset,
-            );
+            output.block_content_end =
+                Some(measurement.alignment_block_size + padding.top + border.top + block_offset);
             output.scrollable_overflow_rect.bottom = output.scrollable_overflow_rect.bottom.max(
                 measurement.scrollable_block_size
                     + padding.top
@@ -2629,10 +2507,10 @@ where
             );
             output.baselines.first = measurement
                 .first_baseline
-                .map(|baseline| baseline + padding.top + border.top + scrollbar_insets.top);
+                .map(|baseline| baseline + padding.top + border.top);
             output.baselines.last = measurement
                 .last_baseline
-                .map(|baseline| baseline + padding.top + border.top + scrollbar_insets.top);
+                .map(|baseline| baseline + padding.top + border.top);
             if measurement.has_non_phantom_line {
                 output.margins_can_collapse_through = false;
             }
@@ -2654,8 +2532,8 @@ where
                     text_layout,
                     &measurement,
                     Point {
-                        x: padding.left + border.left + scrollbar_insets.left,
-                        y: padding.top + border.top + scrollbar_insets.top,
+                        x: padding.left + border.left,
+                        y: padding.top + border.top,
                     },
                     content_box_size,
                     self.boxes[id].style.direction(),
@@ -2709,6 +2587,7 @@ where
         content_widths_memo: &mut InlineContentWidthsMemo,
         is_floated: bool,
         block_context: Option<&mut BlockContext<'_>>,
+        mut measured_sizes: Option<&mut MeasuredSizes>,
     ) -> InlineMeasurement {
         // A previous probe may have justified its accepted lines, which
         // changes whitespace cluster advances in place. Start the next probe
@@ -2785,7 +2664,11 @@ where
                         margins.left + margins.right,
                         baseline.is_some()
                             && object.vertical_align.kind == crate::LayoutInlineAlignment::Baseline,
+                        measured_sizes.as_deref_mut(),
                     );
+                    if let Some(sizes) = &mut measured_sizes {
+                        sizes.insert(object.box_id, child_output.size);
+                    }
                     inline_box.width =
                         (margins.left + margins.right + child_output.size.width).max(0.0);
                     inline_box.height =
@@ -2993,9 +2876,6 @@ where
                     .resolve_or_zero(basis, resolve_stylo_calc_value);
                 minimum -= padding.horizontal_axis_sum() + border.horizontal_axis_sum();
             }
-            minimum -= self
-                .get_scrollbar_insets(owner.to_taffy())
-                .horizontal_axis_sum();
             width = width.max(minimum.max(0.0));
         }
         // Taffy may feed an intrinsic inline size back through a quantized
@@ -3058,6 +2938,7 @@ where
                         y: padding_border.top,
                     },
                     &mut floats,
+                    measured_sizes.as_deref_mut(),
                 );
                 alignment_float_height = content_context.floated_content_height_contribution();
                 if contains_floats {
@@ -3082,6 +2963,7 @@ where
                         y: padding_border.top,
                     },
                     &mut floats,
+                    measured_sizes,
                 );
                 alignment_float_height = content_context.floated_content_height_contribution();
                 float_height = Some(alignment_float_height);
@@ -3175,6 +3057,7 @@ where
         block_context: &mut BlockContext<'_>,
         content_offset: Point<f32>,
         floats: &mut Vec<InlineFloatPlacement>,
+        mut measured_sizes: Option<&mut MeasuredSizes>,
     ) -> Vec<f32> {
         let wraps = self.boxes[context.root_style]
             .style
@@ -3281,7 +3164,11 @@ where
                     };
                     // Floats affect line exclusions without supplying a baseline to the line.
                     let output = self.with_baseline_measurement(false, |world| {
-                        world.compute_child_layout(child.to_taffy(), layout_inputs)
+                        world.compute_child_layout_with_measurements(
+                            child.to_taffy(),
+                            layout_inputs,
+                            measured_sizes.as_deref_mut(),
+                        )
                     });
                     let state = breaker.state_mut();
                     let position = block_context.place_floated_box(
@@ -3292,6 +3179,9 @@ where
                         clear,
                         false,
                     );
+                    if let Some(sizes) = &mut measured_sizes {
+                        sizes.insert(child, output.size);
+                    }
                     floats.push(InlineFloatPlacement {
                         child,
                         location: Point {
@@ -3433,7 +3323,6 @@ where
         order: usize,
         parent_width: Option<f32>,
     ) {
-        let scrollbar_size = self.get_scrollbar_insets(child.to_taffy()).sum_axes();
         let style = self.boxes[child].style.numeric();
         let padding = style
             .padding()
@@ -3449,7 +3338,7 @@ where
             location,
             size: output.size,
             scrollable_overflow_rect: output.scrollable_overflow_rect,
-            scrollbar_size,
+            scrollbar_size: Size::ZERO,
             border,
             padding,
             margin,
@@ -3771,7 +3660,7 @@ mod tests {
     }
 
     #[test]
-    fn css_subpixel_adapter_preserves_cumulative_edge_rounding() {
+    fn css_subpixel_rounding_preserves_cumulative_edges() {
         let root = NodeId::new(0);
         let child = NodeId::new(1);
         let layout = |x, width| Layout {
@@ -3900,7 +3789,7 @@ mod tests {
             },
             vertical_margins_are_collapsible: Line::FALSE,
         };
-        let first = world.compute_inline_formatting_context(owner, inputs, None);
+        let first = world.compute_inline_formatting_context(owner, inputs, None, None);
         let accepted = output_signature(&world);
         assert!(
             !accepted.4.is_empty(),
@@ -3928,7 +3817,7 @@ mod tests {
             },
             ..inputs
         };
-        world.compute_inline_formatting_context(owner, probe, None);
+        world.compute_inline_formatting_context(owner, probe, None, None);
         assert_eq!(output_signature(&world), accepted);
         assert!(
             world.boxes[0]
@@ -3940,7 +3829,7 @@ mod tests {
         );
         assert_eq!(world.inline_numeric_reuse.as_ref().unwrap().hits(), 0);
 
-        let warm = world.compute_inline_formatting_context(owner, inputs, None);
+        let warm = world.compute_inline_formatting_context(owner, inputs, None, None);
         assert_eq!(warm, first);
         assert_eq!(output_signature(&world), accepted);
         assert_eq!(world.inline_numeric_reuse.as_ref().unwrap().hits(), 1);
@@ -3958,9 +3847,9 @@ mod tests {
             },
             ..inputs
         };
-        let updated = world.compute_inline_formatting_context(owner, changed, None);
+        let updated = world.compute_inline_formatting_context(owner, changed, None, None);
         let mut cold = text_world();
-        let cold_output = cold.compute_inline_formatting_context(owner, changed, None);
+        let cold_output = cold.compute_inline_formatting_context(owner, changed, None, None);
         assert_eq!(updated, cold_output);
         assert_eq!(output_signature(&world), output_signature(&cold));
         assert_eq!(updated.size.width, 180.0);
@@ -3993,18 +3882,19 @@ mod tests {
             &computed,
             world.boxes[0].style.stylo_computed_values().unwrap(),
         ));
-        let overridden = world.compute_inline_formatting_context(owner, changed, None);
+        let overridden = world.compute_inline_formatting_context(owner, changed, None, None);
         assert_ne!(overridden, updated);
         assert_eq!(world.inline_numeric_reuse.as_ref().unwrap().hits(), 0);
 
         let mut cold_override = text_world();
         cold_override.inline_numeric_reuse = None;
         cold_override.boxes[0].style = world.boxes[0].style.clone();
-        let cold_overridden = cold_override.compute_inline_formatting_context(owner, changed, None);
+        let cold_overridden =
+            cold_override.compute_inline_formatting_context(owner, changed, None, None);
         assert_eq!(overridden, cold_overridden);
         assert_eq!(output_signature(&world), output_signature(&cold_override));
 
-        // A scrollbar feedback pass changes the parent's raw width budget.
+        // Change the parent's raw width budget.
         // The same known width with absolute/auto sizing still produces the
         // same content constraints, so retain the accepted final paragraph.
         let mut fixed = text_world();
@@ -4019,7 +3909,7 @@ mod tests {
             },
             ..changed
         };
-        let fixed_output = fixed.compute_inline_formatting_context(owner, raw_narrow, None);
+        let fixed_output = fixed.compute_inline_formatting_context(owner, raw_narrow, None, None);
         let fixed_signature = output_signature(&fixed);
         assert_eq!(fixed_output.size.width, 180.0);
         fixed.boxes[0]
@@ -4042,14 +3932,15 @@ mod tests {
             },
             ..raw_narrow
         };
-        let reused = fixed.compute_inline_formatting_context(owner, raw_wide, None);
+        let reused = fixed.compute_inline_formatting_context(owner, raw_wide, None, None);
         assert_eq!(fixed.inline_numeric_reuse.as_ref().unwrap().hits(), 1);
         assert_eq!(reused, fixed_output);
         assert_eq!(output_signature(&fixed), fixed_signature);
 
         let mut cold_fixed = text_world();
         cold_fixed.inline_numeric_reuse = None;
-        let cold_recomputed = cold_fixed.compute_inline_formatting_context(owner, raw_wide, None);
+        let cold_recomputed =
+            cold_fixed.compute_inline_formatting_context(owner, raw_wide, None, None);
         assert_eq!(reused, cold_recomputed);
         assert_eq!(output_signature(&fixed), output_signature(&cold_fixed));
     }

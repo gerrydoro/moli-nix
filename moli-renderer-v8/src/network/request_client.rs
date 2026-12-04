@@ -39,14 +39,16 @@ pub struct ResourceRequestClient {
     resource_runtime: BrowserResourceRuntime,
     page_network_policy: PageNetworkPolicy,
     browser_site_context: Option<Arc<BrowserCookieFacadeContext>>,
-    document_file_access: DocumentFileAccess,
+    context: RequestClientContext,
 }
 
 #[derive(Clone, Default)]
-enum DocumentFileAccess {
+enum RequestClientContext {
     #[default]
-    None,
-    Navigation(Arc<url::Url>),
+    Standalone,
+    Navigation {
+        local_file_url: Option<Arc<url::Url>>,
+    },
     Document(Weak<DocumentResourceLoaderAuthority>),
 }
 
@@ -136,7 +138,7 @@ impl ResourceRequestClient {
             resource_runtime,
             page_network_policy,
             browser_site_context: None,
-            document_file_access: DocumentFileAccess::None,
+            context: RequestClientContext::Standalone,
         }
     }
 
@@ -147,34 +149,50 @@ impl ResourceRequestClient {
             seed.browser_resource_runtime(),
             seed.page_network_policy(),
         );
-        if seed.loaded_local_file() {
-            client.document_file_access =
-                DocumentFileAccess::Navigation(Arc::new(seed.final_url().clone()));
-        }
+        client.context = RequestClientContext::Navigation {
+            local_file_url: seed
+                .loaded_local_file()
+                .then(|| Arc::new(seed.final_url().clone())),
+        };
         client
     }
 
     pub(super) fn commits_file_document(&self, url: &url::Url) -> bool {
-        matches!(&self.document_file_access, DocumentFileAccess::Navigation(expected) if **expected == *url)
+        matches!(&self.context, RequestClientContext::Navigation { local_file_url: Some(expected) } if **expected == *url)
     }
 
-    pub(super) fn with_document_file_authority(
+    pub(super) fn with_document_authority(
         mut self,
         authority: &Arc<DocumentResourceLoaderAuthority>,
     ) -> Self {
-        self.document_file_access = if authority.allows_local_files() {
-            DocumentFileAccess::Document(Arc::downgrade(authority))
-        } else {
-            DocumentFileAccess::None
-        };
+        self.context = RequestClientContext::Document(Arc::downgrade(authority));
         self
+    }
+
+    pub(crate) fn is_document_bound(&self) -> bool {
+        matches!(self.context, RequestClientContext::Document(_))
+    }
+
+    pub(crate) fn document_resource_loader(
+        &self,
+    ) -> Result<Option<super::context::DocumentResourceLoader>> {
+        let RequestClientContext::Document(authority) = &self.context else {
+            return Ok(None);
+        };
+        let authority = authority
+            .upgrade()
+            .ok_or_else(|| anyhow!("net::ERR_ABORTED"))?;
+        let loader =
+            super::context::DocumentResourceLoader::from_authority(self.clone(), authority);
+        ensure!(loader.accepts_ordinary_loads(), "net::ERR_ABORTED");
+        Ok(Some(loader))
     }
 
     pub(crate) fn has_document_file_access(&self) -> bool {
         if self.local_file_policy().blocks_host_file_access() {
             return false;
         }
-        matches!(&self.document_file_access, DocumentFileAccess::Document(authority)
+        matches!(&self.context, RequestClientContext::Document(authority)
             if authority.upgrade().is_some_and(|authority| authority.allows_local_files()))
     }
 
@@ -277,7 +295,7 @@ impl ResourceRequestClient {
             self.page_network_policy.frozen_request_view(),
         );
         client.browser_site_context = self.browser_site_context.clone();
-        client.document_file_access = self.document_file_access.clone();
+        client.context = self.context.clone();
         client
     }
 
@@ -305,8 +323,8 @@ impl ResourceRequestClient {
             self.resource_runtime.clone(),
             self.page_network_policy.isolated_same_page_copy(),
         );
-        if let DocumentFileAccess::Navigation(url) = &self.document_file_access {
-            client.document_file_access = DocumentFileAccess::Navigation(url.clone());
+        if matches!(self.context, RequestClientContext::Navigation { .. }) {
+            client.context = self.context.clone();
         }
         client
     }
@@ -408,7 +426,11 @@ impl ResourceRequestClient {
     /// Fetches a browser resource for a consumer that requires a CORS-accepted
     /// response. Checks streaming responses before collecting the body and
     /// checks shared script responses for every consumer, including cache hits.
-    pub(crate) async fn fetch_browser_resource_text(&self, request: Request) -> Result<Response> {
+    pub(crate) async fn fetch_browser_resource_text(
+        &self,
+        request: Request,
+        cancel: Option<FetchCancelHandle>,
+    ) -> Result<Response> {
         let origin = request.browser_origin()?;
         let cors_origin = (request.request_mode == RequestMode::Cors
             && !self.web_security_disabled())
@@ -423,7 +445,7 @@ impl ResourceRequestClient {
             && !request.auth_requires_buffered_transport()
         {
             let response = self
-                .fetch_raw_stream_with_cancel(request, FetchCancelHandle::new())
+                .fetch_raw_stream_with_cancel(request, cancel.unwrap_or_default())
                 .await?;
             validate_cors_response_chain(origin, &response.head(), credentials_mode, false)
                 .map_err(anyhow::Error::msg)?;
@@ -433,7 +455,8 @@ impl ResourceRequestClient {
         let response = if use_script_cache {
             self.fetch_cacheable_script_text_stream(request).await?
         } else {
-            self.fetch_text_stream(request).await?
+            self.fetch_text_stream_with_cancel(request, cancel.unwrap_or_default())
+                .await?
         };
         if let Some(origin) = &cors_origin {
             validate_cors_response_chain(origin, &response.head(), credentials_mode, false)
@@ -648,7 +671,6 @@ impl ResourceRequestClient {
         if let Some(result) = self.local_text_response(&request) {
             let task_runner = resource_load.task_runner();
             task_runner.spawn(async move {
-                resource_load.finish();
                 callback(result);
             });
             return Ok(());
@@ -668,12 +690,10 @@ impl ResourceRequestClient {
             }
             let cancel_handle = FetchCancelHandle::new();
             resource_load.attach_cancel_handle(cancel_handle.clone());
-            let callback_resource_load = resource_load.clone();
             let started_fetch = self.fetch_text_callback_with_cancel_after_policy(
                 request,
                 cancel_handle,
                 move |result| {
-                    callback_resource_load.finish();
                     if let (Some(started), Some(url)) = (started, timing_url.as_deref()) {
                         let status = result.as_ref().ok().map(|response| response.status);
                         tracing::info!(
@@ -690,9 +710,6 @@ impl ResourceRequestClient {
                     callback(result);
                 },
             );
-            if started_fetch.is_err() {
-                resource_load.finish();
-            }
             return started_fetch;
         }
 
@@ -706,7 +723,6 @@ impl ResourceRequestClient {
                 let result = result
                     .map(response_with_memory_cache_hit)
                     .map_err(anyhow::Error::msg);
-                resource_load.finish();
                 if let Some(url) = timing_url.as_deref() {
                     let status = result.as_ref().ok().map(|response| response.status);
                     tracing::info!(
@@ -739,11 +755,9 @@ impl ResourceRequestClient {
                 stage = "script_text_cache_wait_start",
             );
         }
-        let callback_resource_load = resource_load.clone();
         let callback_timing_url = timing_url.clone();
         let load = Arc::clone(subscription.load());
         let consumer = subscription.wait_callback(Box::new(move |result| {
-            callback_resource_load.finish();
             if let (Some(started), Some(url)) = (started, callback_timing_url.as_deref()) {
                 let status = result.as_ref().ok().map(|response| response.status);
                 tracing::info!(
@@ -1344,6 +1358,27 @@ impl ResourceRequestClient {
             request = request.with_browser_site_context(browser_site_context);
         }
         request
+    }
+
+    /// Apply response headers supplied by the interception owner, in the same
+    /// cookie scope as the transport would use for this request.
+    pub fn apply_intercepted_response_effects(
+        &self,
+        request: impl FnOnce() -> Request,
+        response_url: &url::Url,
+        status: u16,
+        headers: &[(String, Vec<u8>)],
+        kind: moli_fetch::InterceptedResponseKind<'_>,
+    ) -> Result<Vec<moli_cookie_jar::StoredCookieSetReport>> {
+        self.resource_runtime
+            .client()
+            .apply_intercepted_response_effects(
+                || self.bind_browser_site_context(request()),
+                response_url,
+                status,
+                headers,
+                kind,
+            )
     }
 
     fn apply_network_policy(&self, request: Request) -> Result<Request> {

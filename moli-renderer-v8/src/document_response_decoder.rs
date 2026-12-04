@@ -1,6 +1,8 @@
 use moli_encoding::DocumentStreamingDecoder;
 use moli_encoding_detector::detect_legacy_html_encoding;
-use moli_web_mime::{is_json_mime, is_text_document_mime, is_xml_document_mime};
+use moli_web_mime::{
+    is_binary_document_mime_type, is_json_mime, is_text_document_mime, is_xml_document_mime,
+};
 use url::Url;
 
 pub(crate) fn new_document_response_decoder(
@@ -37,11 +39,25 @@ pub(crate) fn decode_document_response(
     final_url: &Url,
     inherited_encoding: Option<&str>,
 ) -> (String, &'static str) {
+    if content_type
+        .is_some_and(|mime| is_binary_document_mime_type(mime) && !is_xml_document_mime(mime))
+    {
+        // Binary navigation bodies stay in the response. A child document must
+        // never feed these bytes to the markup parser.
+        return (String::new(), "UTF-8");
+    }
     let mut decoder =
         new_document_response_decoder(headers, content_type, final_url, inherited_encoding);
     let mut text = decoder.push(bytes).concat();
     if let Some(tail) = decoder.finish() {
         text.push_str(&tail);
+    }
+    if decoder.had_errors() && content_type.is_some_and(is_xml_document_mime) {
+        // Decoding an XML response is fatal on invalid byte sequences. Supply
+        // a diagnostic document before any XML parser or author script runs.
+        text = "<parsererror xmlns='http://www.w3.org/1999/xhtml'>\
+                Invalid byte sequence in the XML document.</parsererror>"
+            .to_owned();
     }
     (text, decoder.document_encoding_name())
 }
@@ -49,6 +65,15 @@ pub(crate) fn decode_document_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_navigation_responses_have_no_markup_source() {
+        let url = Url::parse("https://example.test/document").unwrap();
+        for mime in ["image/png", "audio/wav", "video/webm"] {
+            let (decoded, _) = decode_document_response(b"raw bytes", &[], Some(mime), &url, None);
+            assert!(decoded.is_empty(), "{mime}");
+        }
+    }
 
     #[test]
     fn xml_responses_ignore_html_meta_encoding_declarations() {
@@ -99,5 +124,19 @@ mod tests {
             assert_eq!(decoded, source, "{mime}");
             assert_eq!(encoding, "UTF-8", "{mime}");
         }
+    }
+
+    #[test]
+    fn xml_decode_errors_replace_the_source_with_a_diagnostic_document() {
+        let url = Url::parse("https://example.test/document").unwrap();
+        let mime = Some("application/xml");
+        let (decoded, charset) =
+            decode_document_response(b"<root>\xff</root>", &[], mime, &url, None);
+        assert_eq!(charset, "UTF-8");
+        assert!(decoded.starts_with("<parsererror "));
+
+        let source = "<root>\u{fffd}</root>";
+        let (decoded, _) = decode_document_response(source.as_bytes(), &[], mime, &url, None);
+        assert_eq!(decoded, source);
     }
 }

@@ -55,6 +55,7 @@ pub(in crate::network) struct ScriptTextCacheKey {
     storage_access_status: String,
     integrity: Option<String>,
     request_headers: Vec<(String, String)>,
+    redirect_headers: Option<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -704,6 +705,11 @@ pub(in crate::network) fn script_text_cache_key(request: &Request) -> ScriptText
             .subresource_request_metadata()
             .and_then(|metadata| metadata.integrity.clone()),
         request_headers: request.request_headers.to_byte_strings(),
+        // A CDP override can make the first hop identical to a persistent
+        // header list while restoring different headers on a redirect.
+        redirect_headers: request
+            .redirect_headers()
+            .map(moli_fetch::RequestHeaders::to_byte_strings),
     }
 }
 
@@ -877,6 +883,7 @@ fn script_text_key_retained_bytes(key: &ScriptTextCacheKey) -> usize {
     let request_headers = key
         .request_headers
         .iter()
+        .chain(key.redirect_headers.iter().flatten())
         .fold(0usize, |bytes, (name, value)| {
             bytes.saturating_add(name.len()).saturating_add(value.len())
         });
@@ -1290,6 +1297,33 @@ mod tests {
         assert!(!cache.contains_script_text(&first_key));
         assert!(cache.contains_script_text(&second_key));
         assert!(cache.retained_bytes <= cache.retained_bytes_limit);
+    }
+
+    #[test]
+    fn redirect_headers_count_towards_script_cache_budget() {
+        let mut request = script_request("https://cache.test/app.js");
+        let response = response(request.url.as_str(), "window.loaded = true;");
+        let original_key = script_text_cache_key(&request);
+        let original_weight = script_text_retained_bytes(&original_key, &response);
+        let (name, value) = ("x-page-header".to_owned(), "v".repeat(512));
+        let budget = original_weight + name.len() + value.len() - 1;
+        let mut cache = SharedMemoryResourceCache::with_limits(budget, usize::MAX);
+        insert_script(&mut cache, &request, response.clone());
+
+        moli_fetch::RequestOverrides {
+            headers: Some(moli_fetch::RequestHeaderOverride::current_request(
+                Default::default(),
+                None,
+            )),
+            ..Default::default()
+        }
+        .apply(&mut request);
+        request.apply_default_headers(&vec![(name, value)].into());
+        let scoped_key = script_text_cache_key(&request);
+        insert_script(&mut cache, &request, response);
+
+        assert!(!cache.contains_script_text(&scoped_key));
+        assert!(cache.contains_script_text(&original_key));
     }
 
     #[test]

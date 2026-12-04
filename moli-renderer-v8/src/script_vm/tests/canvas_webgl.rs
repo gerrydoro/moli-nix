@@ -58,7 +58,6 @@ fn create_image_bitmap_matches_chromium_offscreen_canvas_and_close_contract() {
               descriptor.configurable,
               descriptor.writable,
               caughtName(() => new createImageBitmap(drawn)),
-              caughtName(() => createImageBitmap()),
             ],
             constructorShape: [
               typeof ImageBitmap,
@@ -71,6 +70,8 @@ fn create_image_bitmap_matches_chromium_offscreen_canvas_and_close_contract() {
             settled: false,
           };
           Promise.all([
+            createImageBitmap().then(() => "resolved", error => error.name),
+            createImageBitmap({}).then(() => "resolved", error => error.name),
             createImageBitmap(blank).then(
               () => "resolved",
               error => `rejected:${error.name}`,
@@ -88,7 +89,8 @@ fn create_image_bitmap_matches_chromium_offscreen_canvas_and_close_contract() {
               const closeResult = bitmap.close();
               return [before, typeof closeResult, bitmap.width, bitmap.height];
             }),
-          ]).then(([blankOutcome, bitmapOutcome]) => {
+          ]).then(([missingSource, invalidSource, blankOutcome, bitmapOutcome]) => {
+            __imageBitmapProbe.invalidSources = [missingSource, invalidSource];
             __imageBitmapProbe.blankOutcome = blankOutcome;
             __imageBitmapProbe.bitmapOutcome = bitmapOutcome;
             __imageBitmapProbe.settled = true;
@@ -104,7 +106,36 @@ fn create_image_bitmap_matches_chromium_offscreen_canvas_and_close_contract() {
         .expect("createImageBitmap probe should be readable");
     assert_eq!(
         result,
-        r#"{"functionShape":["function","createImageBitmap",1,false,true,true,true,"TypeError","TypeError"],"constructorShape":["function","ImageBitmap",0,"[object ImageBitmap]",true,"TypeError"],"settled":true,"blankOutcome":"rejected:InvalidStateError","bitmapOutcome":[["[object ImageBitmap]",true,true,0,16,9,"function"],"undefined",0,0]}"#
+        r#"{"functionShape":["function","createImageBitmap",1,false,true,true,true,"TypeError"],"constructorShape":["function","ImageBitmap",0,"[object ImageBitmap]",true,"TypeError"],"settled":true,"invalidSources":["TypeError","TypeError"],"blankOutcome":"rejected:InvalidStateError","bitmapOutcome":[["[object ImageBitmap]",true,true,0,16,9,"function"],"undefined",0,0]}"#
+    );
+}
+
+#[test]
+fn create_image_bitmap_captures_html_canvas_pixels_at_call_time() {
+    let mut vm = new_storage_test_vm("https://html-canvas-bitmap.test/");
+    vm.exec(
+        r#"
+(async () => {
+    const source = document.createElement('canvas');
+    source.width = source.height = 1;
+    const ctx = source.getContext('2d');
+    ctx.fillStyle = '#010203';
+    ctx.fillRect(0, 0, 1, 1);
+    const snapshot = createImageBitmap(source);
+    source.width = 0;
+    const bitmap = await snapshot;
+    const target = new OffscreenCanvas(1, 1).getContext('2d');
+    target.drawImage(bitmap, 0, 0);
+    globalThis.htmlCanvasBitmap = [...target.getImageData(0, 0, 1, 1).data,
+        await createImageBitmap(source).then(() => 'resolved', error => error.name)];
+})()
+"#,
+        None,
+    )
+    .expect("HTMLCanvasElement bitmap should be created");
+    assert_eq!(
+        vm.eval("JSON.stringify(htmlCanvasBitmap)").unwrap(),
+        r#"[1,2,3,255,"InvalidStateError"]"#
     );
 }
 
@@ -945,6 +976,35 @@ fn html_canvas_linear_gradient_surface_is_available_for_fingerprinting_scripts()
     assert_eq!(
         result,
         r##"{"createType":"function","addType":"function","instance":true,"tag":"[object CanvasGradient]","addStops":"ok","badOffset":"IndexSizeError","badCoordinate":"NotSupportedError"}"##
+    );
+}
+
+#[test]
+fn canvas_to_blob_encodes_jpeg_and_keeps_png_fallback() {
+    let mut vm = new_storage_page_task_executor_test_vm("https://canvas-blob-encoding.test/");
+    vm.eval(
+        r#"
+(() => {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 2;
+  canvas.getContext('2d').fillRect(0, 0, 2, 2);
+  globalThis.blobEncoding = [];
+  canvas.toBlob(async blob => {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    blobEncoding[0] = [blob.type, ...bytes.slice(0, 3)];
+  }, 'IMAGE/JPEG', 0.75);
+  canvas.toBlob(async blob => {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    blobEncoding[1] = [blob.type, ...bytes.slice(0, 4)];
+  }, 'image/unsupported');
+})()
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        vm.eval_after_selected_page_tasks("JSON.stringify(blobEncoding)")
+            .unwrap(),
+        r#"[["image/jpeg",255,216,255],["image/png",137,80,78,71]]"#
     );
 }
 
@@ -4493,4 +4553,30 @@ async fn spawn_gated_image_csp_child_document_server() -> (
         release_tx,
         server,
     )
+}
+
+#[test]
+fn image_bitmap_copies_the_native_image_data_pixels() {
+    let mut vm = new_storage_test_vm("https://image-data-bitmap.test/");
+    vm.exec(
+        r#"
+(() => {
+  const input = new ImageData(new Uint8ClampedArray([10, 20, 30, 255]), 1, 1);
+  const promise = createImageBitmap(input);
+  input.data.fill(0);
+  promise.then(bitmap => {
+    const target = new OffscreenCanvas(1, 1).getContext("2d");
+    target.drawImage(bitmap, 0, 0);
+    globalThis.imageDataBitmapResult =
+      [bitmap.width, bitmap.height, ...target.getImageData(0, 0, 1, 1).data];
+  });
+})()
+"#,
+        None,
+    )
+    .expect("ImageData bitmap should be created");
+    assert_eq!(
+        vm.eval("JSON.stringify(imageDataBitmapResult)").unwrap(),
+        "[1,1,10,20,30,255]"
+    );
 }

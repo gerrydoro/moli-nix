@@ -36,18 +36,7 @@ pub(super) fn request_for_pending_subresource(
     request_headers: moli_fetch::RequestHeaders,
     request_body_bytes: Option<bytes::Bytes>,
 ) -> moli_fetch::Request {
-    let captured_request = pending
-        .dispatch
-        .as_ref()
-        .map(|dispatch| &dispatch.request)
-        .or_else(|| {
-            pending
-                .continuation
-                .window_fetch()?
-                .intercepted_request
-                .as_deref()
-        });
-    if let Some(request) = captured_request {
+    if let Some(request) = pending.captured_request() {
         let mut request = request.clone();
         request.url = request_url.clone();
         request.method = request_method.to_owned();
@@ -131,8 +120,52 @@ pub(super) fn request_for_pending_subresource(
     with_subresource_request_metadata(request, pending.info.resource_type)
 }
 
+#[cfg(any(test, feature = "devtools"))]
+pub(super) fn apply_pending_response_effects(
+    pending: &PendingSubresourceFetchState,
+    response_url: &Url,
+    status: u16,
+    headers: &[(String, Vec<u8>)],
+    redirect_chain: &[crate::protocol_types::NavigationRedirect],
+    kind: moli_fetch::InterceptedResponseKind<'_>,
+) -> Result<Vec<moli_cookie_jar::StoredCookieSetReport>, String> {
+    pending
+        .load
+        .request_client()
+        .apply_intercepted_response_effects(
+            || {
+                request_for_pending_subresource(
+                    pending,
+                    &pending.info.url,
+                    &pending.info.method,
+                    pending.info.request_headers.clone(),
+                    pending.info.request_body_bytes.clone(),
+                )
+                .with_response_redirect_chain(redirect_chain.iter().cloned())
+            },
+            response_url,
+            status,
+            headers,
+            kind,
+        )
+        .map_err(|error| error.to_string())
+}
+
 impl PendingSubresourceFetchState {
-    /// Keep protocol display fields and the captured Window request together.
+    fn captured_request(&self) -> Option<&moli_fetch::Request> {
+        self.dispatch
+            .as_ref()
+            .map(|dispatch| &dispatch.request)
+            .or_else(|| match &self.continuation {
+                PendingSubresourceContinuation::ChildDocument(fetch) => fetch.request(),
+                PendingSubresourceContinuation::Fetch(fetch) => {
+                    fetch.intercepted_request.as_deref()
+                }
+                _ => None,
+            })
+    }
+
+    /// Keep protocol display fields and the continuation's request together.
     /// Cookie observations belong to each dispatch/redirect decision.
     pub(super) fn update_request_snapshot(&mut self, request: moli_fetch::Request) {
         self.info.url = request.url.clone();
@@ -141,8 +174,14 @@ impl PendingSubresourceFetchState {
         self.info.request_body_bytes = request.body.clone();
         self.info.request_body = request.body_text().map(|text| text.into_owned());
         self.redirect_headers = request.redirect_headers().cloned();
-        if let PendingSubresourceContinuation::Fetch(fetch) = &mut self.continuation {
-            fetch.intercepted_request = Some(Box::new(request));
+        match &mut self.continuation {
+            PendingSubresourceContinuation::Fetch(fetch) => {
+                fetch.intercepted_request = Some(Box::new(request));
+            }
+            PendingSubresourceContinuation::ChildDocument(fetch) => {
+                fetch.update_intercepted_request(request, &self.info);
+            }
+            _ => {}
         }
     }
 }

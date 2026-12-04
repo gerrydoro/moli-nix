@@ -1827,6 +1827,30 @@ mod tests {
     }
 
     #[test]
+    fn selectedcontent_excludes_clones_from_the_select_options() {
+        let mut host = DomHost::from_dom(NativeDom::new_html(test_url()));
+        let select = host.create_element("select");
+        let selected = host.create_element("option");
+        let content = host.create_element("selectedcontent");
+        let clone = host.create_element("option");
+        let foreign = host
+            .create_element_ns(Some("urn:other"), "selectedcontent")
+            .unwrap();
+        let other = host.create_element("option");
+        assert!(host.set_attribute(selected, "selected", ""));
+        assert!(host.set_attribute(clone, "selected", ""));
+        assert!(host.append_child(select, selected));
+        assert!(host.append_child(select, content));
+        assert!(host.append_child(content, clone));
+        assert!(host.append_child(select, foreign));
+        assert!(host.append_child(foreign, other));
+        assert_eq!(host.option_nearest_ancestor_select(clone), None);
+        assert_eq!(host.option_nearest_ancestor_select(other), Some(select));
+        assert_eq!(host.select_option_elements(select), [selected, other]);
+        assert_eq!(host.select_selected_option_elements(select), [selected]);
+    }
+
+    #[test]
     fn select_option_list_uses_option_nearest_ancestor_select() {
         let mut host = DomHost::from_dom(NativeDom::new_html(test_url()));
         let document = host.document_node_id();
@@ -2076,6 +2100,26 @@ mod tests {
             removed.slots().assignment_changes()[0].assigned_nodes(),
             &[]
         );
+    }
+
+    #[test]
+    fn shadow_slot_assignment_uses_null_namespace_names() {
+        let mut host = DomHost::from_dom(NativeDom::new_html(test_url()));
+        let shadow_host = host.create_element("div");
+        let shadow_root = host.attach_shadow_root(shadow_host, "open").unwrap();
+        let slot = host.create_element("slot");
+        let child = host.create_element("span");
+        let namespace = Some("urn:attribute-test");
+        assert!(host.set_attribute_ns(slot, namespace, None, "name", "named"));
+        assert!(host.set_attribute_ns(child, namespace, None, "slot", "other"));
+        assert!(host.append_child(shadow_root, slot));
+        assert!(host.append_child(shadow_host, child));
+
+        assert_eq!(host.assigned_slot_for_node(child), Some(slot));
+        assert!(host.set_attribute_ns(slot, None, None, "name", "named"));
+        assert_eq!(host.assigned_slot_for_node(child), None);
+        assert!(host.set_attribute_ns(child, None, None, "slot", "named"));
+        assert_eq!(host.assigned_slot_for_node(child), Some(slot));
     }
 
     #[test]
@@ -3901,6 +3945,23 @@ mod tests {
             .expect("shadow-including HTML");
         assert!(html.contains("<template shadowrootmode=\"open\">"));
         assert!(html.contains("</template></article><script></script>"));
+    }
+
+    #[test]
+    fn same_document_adoption_keeps_connected_nodes_connected() {
+        let mut host = DomHost::from_dom(NativeDom::new_html(test_url()));
+        let document = host.document_handle();
+        let element = host.create_element("div");
+        let text = host.create_text_node("text");
+        assert!(host.append_child(document, element));
+        assert!(host.append_child(element, text));
+        let (_, stylesheet_changes) = host
+            .adopt_node_with_stylesheet_owner_changes(document, element)
+            .unwrap();
+        assert!(stylesheet_changes.is_empty());
+        assert_eq!(host.owner_document_handle(text), Some(document));
+        assert!(host.is_connected(element));
+        assert!(host.is_connected(text));
     }
 
     #[test]

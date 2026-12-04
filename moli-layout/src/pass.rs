@@ -1,7 +1,7 @@
 use crate::{
-    DocumentLayoutServices, FrozenLayoutTree, LayoutError, LayoutFlushReason, LayoutPassResult,
-    LayoutScrollbarAxis, LayoutSource, LayoutStyleResolver, LayoutViewport, LayoutWorld,
-    PaintCaptureRequest, PaintSnapshot, PaintViewport, build_layout_world,
+    DocumentLayoutServices, LayoutError, LayoutFlushReason, LayoutPassResult, LayoutSource,
+    LayoutStyleResolver, LayoutViewport, LayoutWorld, PaintCaptureRequest, PaintSnapshot,
+    PaintViewport, build_layout_world,
     form::prepare_form_controls,
     inline::prepare_inline_contexts,
     layout_tree::FrozenInlineSvgInputs,
@@ -9,44 +9,34 @@ use crate::{
     overflow::OverflowProjection,
     projection::{RetainedPaintData, finish_layout_pass},
     taffy_tree::{
-        compute_prepared_world_layout, positioned_scope::PositionedScope, prepare_world_layout,
+        DocumentLayoutMode, compute_full_numeric_layout, prepare_world_layout,
+        relayout_scope::{RelayoutRejection, RelayoutScope, ScopeAttempt},
     },
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-mod positioned_scope_tests;
+mod relayout_scope_tests;
 
-/// Owned products for one embedded browsing context in the same synchronous
-/// layout demand as its parent.
-pub struct EmbeddedFrameSnapshot<N>
-where
-    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
-{
-    pub tree: FrozenLayoutTree<N>,
+/// Products needed to place or paint an embedded browsing context. The
+/// renderer keeps the child's local geometry with its Document.
+pub struct EmbeddedFrameSnapshot<N> {
     pub paint: Option<PaintSnapshot>,
     pub css_image_references: Vec<crate::LayoutCssImageReference<N>>,
-    pub(crate) retained_layout: Option<Box<RetainedLayoutWorld<N>>>,
     pub(crate) retained_box_count: usize,
 }
 
-impl<N> EmbeddedFrameSnapshot<N>
-where
-    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
-{
+impl<N> EmbeddedFrameSnapshot<N> {
     #[must_use]
     pub const fn new(
-        tree: FrozenLayoutTree<N>,
         paint: Option<PaintSnapshot>,
         css_image_references: Vec<crate::LayoutCssImageReference<N>>,
     ) -> Self {
         Self {
-            tree,
             paint,
             css_image_references,
-            retained_layout: None,
             retained_box_count: 0,
         }
     }
@@ -66,9 +56,8 @@ pub struct EmbeddedFramePaintRequest {
 /// `viewport` is the iframe's used content-box size rather than an attribute or
 /// computed-style estimate. Implementations must return an owned, source-free
 /// snapshot and must not run JavaScript, lifecycle work, or an event-loop turn.
-/// Recursive child layout is allowed because every nested world remains local
-/// to the same synchronous demand. The parent owns the child tree and any
-/// retained work from the child's publication.
+/// A child can recursively lay out its own embedded Documents for the same
+/// synchronous demand. Only the resulting geometry and paint cross this boundary.
 pub trait EmbeddedFrameRenderer<N>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
@@ -216,7 +205,21 @@ impl LayoutPassRequest {
     }
 
     pub const fn retains_layout_world(self) -> bool {
-        self.retain_layout_world
+        self.retain_layout_world && !self.is_print_layout()
+    }
+
+    const fn is_print_layout(self) -> bool {
+        matches!(self.reason, LayoutFlushReason::Print) || self.requests_pagination()
+    }
+
+    const fn requests_pagination(self) -> bool {
+        matches!(
+            self.paint_capture,
+            Some(PaintCaptureRequest {
+                region: crate::PaintCaptureRegion::PrintDocument,
+                ..
+            })
+        )
     }
 
     /// Whether this demand also needs immutable software-paint input.
@@ -294,9 +297,8 @@ where
 /// Builds one complete layout result and resolves embedded frame geometry after
 /// the parent numeric layout has established their exact content viewports.
 ///
-/// Child trees belong to the parent snapshot. An immediate paint request
-/// composes the child snapshots into the parent. A retained screen paint
-/// request keeps the child paint inputs alongside the parent inputs.
+/// Child trees and immediate paint are composed into the parent snapshot.
+/// The renderer retains each Document's working world separately.
 pub fn build_layout_pass_with_embedded_frames<S, R, F>(
     source: &S,
     styles: &mut R,
@@ -332,8 +334,12 @@ where
     form_control_elapsed: Duration,
     retained_box_count: usize,
     pruned_source_count: usize,
-    reuse_numeric_layout: bool,
-    positioned_scope: Option<Box<PositionedScope>>,
+    numeric_plan: NumericLayoutPlan<N>,
+}
+
+enum NumericLayoutPlan<N> {
+    Document(DocumentLayoutMode),
+    Subtree(Box<RelayoutScope<N>>),
 }
 
 /// A complete retained box update includes every changed native and style
@@ -355,7 +361,6 @@ where
     pub(crate) world: LayoutWorld<N>,
     pub(crate) viewport: LayoutViewport,
     pub(crate) reusable_layout: bool,
-    pub(crate) frames: HashMap<N, (crate::LayoutBoxId, Box<RetainedLayoutWorld<N>>)>,
     pub(crate) paint: Option<Box<RetainedPaintData>>,
 }
 
@@ -382,30 +387,6 @@ impl<N: Copy + std::fmt::Debug + Eq + Hash> RetainedLayoutWorld<N> {
         {
             self.world.release_paint_storage();
         }
-        self.frames.retain(|_, (_, frame)| {
-            frame.discard_paint();
-            frame.can_reuse_layout()
-        });
-    }
-
-    /// The parent refresh moves each frame's existing work into its next pass.
-    pub fn take_embedded_layouts(&mut self) -> HashMap<N, (crate::LayoutBoxId, Box<Self>)> {
-        std::mem::take(&mut self.frames)
-    }
-
-    /// Direct child working worlds currently owned by this layout world.
-    pub fn embedded_layouts(&self) -> impl Iterator<Item = (N, &Self)> {
-        self.frames
-            .iter()
-            .map(|(&frame, (_, world))| (frame, world.as_ref()))
-    }
-
-    pub fn retire_embedded_layout(&mut self, frame: N) -> bool {
-        self.frames.remove(&frame).is_some()
-            || self
-                .frames
-                .values_mut()
-                .any(|(_, child)| child.retire_embedded_layout(frame))
     }
 
     fn into_layout_world(mut self) -> LayoutWorld<N> {
@@ -425,6 +406,7 @@ where
     numeric_layout_elapsed: Duration,
     numeric_metrics: NumericLayoutMetrics,
     overflow_projection: Option<OverflowProjection>,
+    print_breaks: Option<Box<crate::PrintBreaks>>,
 }
 
 #[derive(Clone, Copy)]
@@ -442,66 +424,17 @@ pub(crate) fn svg_viewport_size<N: Copy>(layout_box: &crate::LayoutBox<N>) -> cr
             - layout.border.left
             - layout.border.right
             - layout.padding.left
-            - layout.padding.right
-            - layout.scrollbar_size.width)
+            - layout.padding.right)
             / zoom)
             .max(0.0),
         ((layout.size.height
             - layout.border.top
             - layout.border.bottom
             - layout.padding.top
-            - layout.padding.bottom
-            - layout.scrollbar_size.height)
+            - layout.padding.bottom)
             / zoom)
             .max(0.0),
     )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum ScrollbarOwner<N> {
-    Viewport,
-    Element(N),
-    Pseudo(N, crate::LayoutPseudo),
-}
-
-impl<N: Copy> ScrollbarOwner<N> {
-    fn for_box(layout_box: &crate::LayoutBox<N>) -> Option<Self> {
-        if let Some(source) = layout_box.source() {
-            return Some(Self::Element(source));
-        }
-        let (owner, pseudo) = layout_box.owner().zip(layout_box.pseudo())?;
-        Some(Self::Pseudo(owner, pseudo))
-    }
-}
-
-const SCROLLBAR_AXES: [LayoutScrollbarAxis; 2] = [
-    LayoutScrollbarAxis::Horizontal,
-    LayoutScrollbarAxis::Vertical,
-];
-
-/// Revealed automatic scrollbars, keyed by stable sources across box-tree rebuilds.
-#[derive(PartialEq, Eq)]
-pub struct AutoScrollbars<N: Eq + Hash>(HashSet<(ScrollbarOwner<N>, LayoutScrollbarAxis)>);
-
-impl<N: Eq + Hash> Default for AutoScrollbars<N> {
-    fn default() -> Self {
-        Self(HashSet::new())
-    }
-}
-
-impl<N: Copy + Eq + Hash> AutoScrollbars<N> {
-    /// Record every axis whose visibility differs between two measurements.
-    pub fn extend_changed_axes(&mut self, first: &Self, second: &Self) {
-        self.0
-            .extend(first.0.symmetric_difference(&second.0).copied());
-    }
-
-    /// Add the axes observed in a confirmed cycle to the frozen gutters.
-    pub fn freeze_axes(&mut self, changed: Self) -> bool {
-        let previous_count = self.0.len();
-        self.0.extend(changed.0);
-        self.0.len() != previous_count
-    }
 }
 
 impl<N> MeasuredLayoutPass<N>
@@ -516,7 +449,6 @@ where
     pub fn remeasure(
         self,
         services: &mut DocumentLayoutServices,
-        frozen_scrollbars: &AutoScrollbars<N>,
         prepare: impl FnOnce() -> Result<PreparedLayoutPass<N>, LayoutError>,
     ) -> Result<Self, LayoutError> {
         let Self {
@@ -526,6 +458,7 @@ where
             numeric_layout_elapsed,
             numeric_metrics,
             overflow_projection,
+            ..
         } = self;
         let PreparedLayoutPass {
             world,
@@ -537,8 +470,7 @@ where
         } = prepared;
         drop(world);
         drop(overflow_projection);
-        let mut next =
-            measure_prepared_layout_pass_with_scrollbars(prepare()?, services, frozen_scrollbars)?;
+        let mut next = measure_prepared_layout_pass(prepare()?, services)?;
         next.prepared.started = started;
         next.prepared.box_tree_elapsed += box_tree_elapsed;
         next.prepared.list_marker_elapsed += list_marker_elapsed;
@@ -548,29 +480,6 @@ where
         next.numeric_layout_elapsed += numeric_layout_elapsed;
         next.numeric_metrics.accumulate(numeric_metrics);
         Ok(next)
-    }
-
-    pub fn auto_scrollbars(&self) -> AutoScrollbars<N> {
-        let world = &self.prepared.world;
-        let mut scrollbars = AutoScrollbars::default();
-        if world.environment.scrollbars_hidden {
-            return scrollbars;
-        }
-        for axis in SCROLLBAR_AXES {
-            if world.viewport_scroll_policy.auto_scrollbar_revealed(axis) {
-                scrollbars.0.insert((ScrollbarOwner::Viewport, axis));
-            }
-        }
-        for layout_box in world.boxes.values() {
-            for axis in SCROLLBAR_AXES {
-                if layout_box.style.auto_scrollbar_revealed(axis)
-                    && let Some(owner) = ScrollbarOwner::for_box(layout_box)
-                {
-                    scrollbars.0.insert((owner, axis));
-                }
-            }
-        }
-        scrollbars
     }
 
     /// Untransformed content-box dimensions on the queryable physical axes.
@@ -610,7 +519,7 @@ where
 pub fn prepare_layout_pass_reusing<S, R>(
     source: &S,
     styles: &mut R,
-    request: LayoutPassRequest,
+    mut request: LayoutPassRequest,
     retained: Option<Box<RetainedLayoutWorld<S::NodeId>>>,
     changes: Option<&[LayoutSourceChange<S::NodeId>]>,
 ) -> Result<PreparedLayoutPass<S::NodeId>, LayoutError>
@@ -620,12 +529,12 @@ where
 {
     let started = Instant::now();
     let phase_started = Instant::now();
-    let reusable = retained.filter(|retained| {
-        request.retains_layout_world()
-            && retained.can_reuse_layout()
-            && retained.world.environment == request.environment
-    });
-    let mut positioned_scope = None;
+    if request.is_print_layout() {
+        request.environment.scrollbars_hidden = true;
+    }
+    let profile = moli_trace::cpu_profile_enabled();
+    let reusable =
+        retained.filter(|retained| request.retains_layout_world() && retained.can_reuse_layout());
     let reused = if let Some(retained) = reusable {
         let viewport_changed = retained.viewport != request.viewport;
         // DOM damage does not describe media-query or viewport-unit changes.
@@ -633,24 +542,43 @@ where
         let scope = changes
             .filter(|_| !request.requests_paint())
             .and_then(|changes| {
-                crate::builder::select_positioned_scope(source, styles, &retained.world, changes)
-                    .map(|scope| (scope, changes))
+                let selection_started = profile.then(Instant::now);
+                let scope = crate::builder::select_relayout_scope(
+                    source,
+                    styles,
+                    &retained.world,
+                    changes,
+                )?;
+                Some((
+                    scope,
+                    changes,
+                    selection_started.map(|t| t.elapsed().as_micros()),
+                ))
             });
-        if let Some(((scope, previous_members), changes)) = scope {
+        if let Some((mut scope, changes, selection_us)) = scope {
             // Keep the accepted line fragments of the other formatting contexts.
             let mut world = retained.world;
-            crate::builder::refresh_positioned_scope(
-                source,
-                styles,
-                &mut world,
-                scope.root,
-                previous_members,
-                changes,
-            )?
-            .map(|(count, pruned)| {
-                positioned_scope = Some(scope);
-                (world, count, pruned, false)
-            })
+            let refresh_started = profile.then(Instant::now);
+            match crate::builder::refresh_relayout_scope(
+                source, styles, &mut world, &mut scope, changes,
+            )? {
+                Some((count, pruned)) => {
+                    if let Some(t) = refresh_started {
+                        tracing::info!(target: "moli_cpu_profile", stage = "layout_subtree_refresh",
+                            root = ?scope.root, root_count = 1, member_count = scope.members.len(),
+                            selection_us, refresh_us = t.elapsed().as_micros());
+                    }
+                    Some((
+                        world,
+                        count,
+                        pruned,
+                        NumericLayoutPlan::Subtree(Box::new(scope)),
+                    ))
+                }
+                // This world may contain only part of the new formatting
+                // tree and source index. Rebuild with the source in hand.
+                None => None,
+            }
         } else {
             // Paint metadata indexes the previous publication.
             let mut world = retained.into_layout_world();
@@ -660,28 +588,30 @@ where
             }
             crate::builder::update_layout_world(source, styles, &mut world, changes)?.map(
                 |(count, pruned, reuse_numeric_layout)| {
-                    (
-                        world,
-                        count,
-                        pruned,
-                        reuse_numeric_layout && !viewport_changed,
-                    )
+                    let mode = if reuse_numeric_layout && !viewport_changed {
+                        DocumentLayoutMode::Retained {
+                            invalidated: Vec::new(),
+                        }
+                    } else {
+                        DocumentLayoutMode::Fresh
+                    };
+                    (world, count, pruned, NumericLayoutPlan::Document(mode))
                 },
             )
         }
     } else {
         None
     };
-    let (mut world, retained_box_count, pruned_source_count, reuse_numeric_layout) = match reused {
+    let (mut world, retained_box_count, pruned_source_count, mut numeric_plan) = match reused {
         Some(reused) => reused,
-        None => (build_layout_world(source, styles)?, 0, 0, false),
+        None => (
+            build_layout_world(source, styles)?,
+            0,
+            0,
+            NumericLayoutPlan::Document(DocumentLayoutMode::Fresh),
+        ),
     };
     world.environment = request.environment;
-    if request.viewport.mobile_frame_size().is_some() {
-        // Mobile viewport scrollbars overlay content. Classic scrollbar
-        // gutters would resize the CSS layout in response to frame overflow.
-        world.viewport_scroll_policy.suppress_classic_scrollbars();
-    }
     let box_tree_elapsed = phase_started.elapsed();
     debug_assert!(
         world
@@ -691,11 +621,12 @@ where
         "viewport policy must retain only a live pass-local body box identity"
     );
     let phase_started = Instant::now();
-    let changed_retained_marker_text =
-        positioned_scope.is_none() && prepare_list_markers(&mut world)?;
+    if matches!(numeric_plan, NumericLayoutPlan::Document(_)) && prepare_list_markers(&mut world)? {
+        numeric_plan = NumericLayoutPlan::Document(DocumentLayoutMode::Fresh);
+    }
     let list_marker_elapsed = phase_started.elapsed();
     let phase_started = Instant::now();
-    if positioned_scope.is_none() {
+    if matches!(numeric_plan, NumericLayoutPlan::Document(_)) {
         prepare_form_controls(&mut world, styles)?;
     }
     let form_control_elapsed = phase_started.elapsed();
@@ -708,8 +639,7 @@ where
         form_control_elapsed,
         retained_box_count,
         pruned_source_count,
-        reuse_numeric_layout: reuse_numeric_layout && !changed_retained_marker_text,
-        positioned_scope,
+        numeric_plan,
     })
 }
 
@@ -732,33 +662,22 @@ where
 }
 
 pub fn measure_prepared_layout_pass<N>(
-    prepared: PreparedLayoutPass<N>,
-    services: &mut DocumentLayoutServices,
-) -> Result<MeasuredLayoutPass<N>, LayoutError>
-where
-    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
-{
-    measure_prepared_layout_pass_with_scrollbars(prepared, services, &AutoScrollbars::default())
-}
-
-fn measure_prepared_layout_pass_with_scrollbars<N>(
     mut prepared: PreparedLayoutPass<N>,
     services: &mut DocumentLayoutServices,
-    frozen_scrollbars: &AutoScrollbars<N>,
 ) -> Result<MeasuredLayoutPass<N>, LayoutError>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
+    let mut plan = std::mem::replace(
+        &mut prepared.numeric_plan,
+        NumericLayoutPlan::Document(DocumentLayoutMode::Fresh),
+    );
     let world = &mut prepared.world;
     let retain_inline = prepared.request.retains_layout_world();
     if retain_inline {
-        if world.environment.scrollbars_hidden {
-            world
-                .positioned_layouts
-                .get_or_insert_with(Default::default);
-        } else {
-            world.positioned_layouts = None;
-        }
+        world
+            .relayout_boundaries
+            .get_or_insert_with(Default::default);
         let fonts = services.font_inputs();
         if world.retained_inline_fonts.as_deref() != Some(&fonts) {
             for layout_box in world.boxes.values_mut() {
@@ -766,8 +685,10 @@ where
             }
             world.inline_numeric_reuse = None;
             world.retained_inline_fonts = Some(Box::new(fonts));
-            prepared.reuse_numeric_layout = false;
-            prepared.positioned_scope = None;
+            if matches!(plan, NumericLayoutPlan::Subtree(_)) {
+                RelayoutRejection::ExternalInputsChanged.trace("dispatch", None);
+            }
+            plan = NumericLayoutPlan::Document(DocumentLayoutMode::Fresh);
         }
         if let Some(numeric) = &mut world.inline_numeric_reuse {
             numeric.begin_pass();
@@ -776,35 +697,54 @@ where
         }
     }
     world.validate_invariants()?;
-    if let Some(scope) = prepared.positioned_scope.take() {
-        return measure_positioned_scope(prepared, services, frozen_scrollbars, *scope);
-    }
-    measure_document_layout(prepared, services, frozen_scrollbars)
+    let mode = match plan {
+        NumericLayoutPlan::Document(mode) => mode,
+        NumericLayoutPlan::Subtree(scope) => {
+            return measure_relayout_scope(prepared, services, *scope);
+        }
+    };
+    measure_document_layout(prepared, services, mode)
 }
 
 #[cold]
 #[inline(never)]
-fn measure_positioned_scope<N>(
+fn measure_relayout_scope<N>(
     mut prepared: PreparedLayoutPass<N>,
     services: &mut DocumentLayoutServices,
-    frozen_scrollbars: &AutoScrollbars<N>,
-    scope: PositionedScope,
+    scope: RelayoutScope<N>,
 ) -> Result<MeasuredLayoutPass<N>, LayoutError>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
     let world = &mut prepared.world;
-    let members = crate::taffy_tree::positioned_scope::scope_members(world, scope.root);
+    let root = scope.root;
+    let root_box = &world.boxes[root];
+    let root_inline_owner = root_box.inline_context_owner;
+    let root_inline_position = root_box.inline_static_position;
     let phase = Instant::now();
     let reused_inline_contexts =
         crate::inline::prepare_inline_contexts_for_boxes(world, services, true, |id| {
-            members.contains(&id)
+            scope.members.contains(&id)
         });
+    // The local inline preparation does not revisit the outside context
+    // that owns an explicitly positioned root.
+    world.boxes[root].inline_context_owner = root_inline_owner;
+    world.boxes[root].inline_static_position = root_inline_position;
     let inline_preparation_elapsed = phase.elapsed();
     let phase = Instant::now();
-    let Some((overflow, rebuilt)) = scope.measure(world, &members, prepared.request.viewport)?
-    else {
-        return measure_document_layout(prepared, services, frozen_scrollbars);
+    let (overflow, graph_rebuilt) = match scope.measure(world, prepared.request.viewport)? {
+        ScopeAttempt::Applied {
+            overflow,
+            graph_rebuilt,
+        } => (overflow, graph_rebuilt),
+        ScopeAttempt::RetryDocument(mode) => {
+            let trial_elapsed = phase.elapsed();
+            prepare_document_retry(world, &mode);
+            let mut measured = measure_document_layout(prepared, services, mode)?;
+            measured.inline_preparation_elapsed += inline_preparation_elapsed;
+            measured.numeric_layout_elapsed += trial_elapsed;
+            return Ok(measured);
+        }
     };
     let elapsed = phase.elapsed();
     Ok(MeasuredLayoutPass {
@@ -815,32 +755,48 @@ where
         numeric_metrics: NumericLayoutMetrics {
             pass_count: 1,
             first_pass_elapsed: elapsed,
-            reused_tree: !rebuilt,
-            reused_overflow_projection: !rebuilt,
+            reused_tree: !graph_rebuilt,
+            reused_overflow_projection: !graph_rebuilt,
+            relayout_root: Some(root),
             ..NumericLayoutMetrics::default()
         },
         overflow_projection: Some(overflow),
+        print_breaks: None,
     })
+}
+
+fn prepare_document_retry<N: Copy + std::fmt::Debug + Eq + Hash>(
+    world: &mut LayoutWorld<N>,
+    mode: &DocumentLayoutMode,
+) {
+    match mode {
+        DocumentLayoutMode::Fresh => {
+            world.inline_numeric_reuse = Some(Box::new(crate::inline::InlineNumericReuse::new()));
+        }
+        DocumentLayoutMode::Retained { invalidated } => {
+            if let Some(inline) = &mut world.inline_numeric_reuse {
+                for &id in invalidated {
+                    inline.discard_owner(id);
+                }
+            }
+        }
+    }
 }
 
 fn measure_document_layout<N>(
     mut prepared: PreparedLayoutPass<N>,
     services: &mut DocumentLayoutServices,
-    frozen_scrollbars: &AutoScrollbars<N>,
+    mode: DocumentLayoutMode,
 ) -> Result<MeasuredLayoutPass<N>, LayoutError>
 where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
     let world = &mut prepared.world;
     let retain_inline = prepared.request.retains_layout_world();
-    let mut invalidated = Vec::new();
-    if prepared.reuse_numeric_layout {
-        // Revisit cached Taffy branches that cover IFC fragments. Their
-        // inline results are restored or rebuilt under the current inputs.
-        invalidated.extend(world.boxes.keyed().filter_map(|(id, layout_box)| {
-            layout_box.inline_context_owner.is_some().then_some(id)
-        }));
-    }
+    let (reuse_numeric_layout, mut invalidated) = match mode {
+        DocumentLayoutMode::Fresh => (false, Vec::new()),
+        DocumentLayoutMode::Retained { invalidated } => (true, invalidated),
+    };
     let phase_started = Instant::now();
     let reused_inline_contexts = if retain_inline {
         crate::inline::prepare_inline_contexts_with_retained_inputs(world, services, true)
@@ -850,13 +806,16 @@ where
     };
     let inline_preparation_elapsed = phase_started.elapsed();
     let phase_started = Instant::now();
-    let (numeric_metrics, overflow_projection) = compute_world_layout_with_scrollbars(
-        world,
-        prepared.request.viewport,
-        frozen_scrollbars,
-        prepared.reuse_numeric_layout,
-        invalidated,
-    )?;
+    prepare_numeric_styles(world, reuse_numeric_layout, &mut invalidated);
+    let request = prepared.request;
+    let (numeric_metrics, overflow_projection, print_breaks) = if request.is_print_layout() {
+        let (metrics, breaks) = compute_print_layout(world, request)?;
+        (metrics, None, breaks)
+    } else {
+        let (metrics, overflow) =
+            compute_screen_layout(world, request.viewport, reuse_numeric_layout, &invalidated)?;
+        (metrics, overflow, None)
+    };
     let numeric_layout_elapsed = phase_started.elapsed();
     if moli_trace::cpu_profile_enabled() {
         tracing::info!(
@@ -884,6 +843,7 @@ where
         numeric_layout_elapsed,
         numeric_metrics,
         overflow_projection,
+        print_breaks,
     })
 }
 
@@ -915,6 +875,7 @@ where
         numeric_layout_elapsed,
         numeric_metrics,
         overflow_projection,
+        print_breaks,
     } = measured;
     let mut embedded_viewports = HashMap::new();
     let mut svg_viewports = HashMap::new();
@@ -972,9 +933,8 @@ where
         {
             continue;
         }
-        let viewport = LayoutViewport::new(
-            css_viewport_dimension(width),
-            css_viewport_dimension(height),
+        let viewport = LayoutViewport::for_embedded_content(
+            crate::LayoutSize::new(width, height),
             request.viewport.device_pixel_ratio,
         );
         embedded_viewports.insert(id, (source, viewport));
@@ -996,6 +956,7 @@ where
         embedded_viewports,
         frames,
         overflow_projection,
+        print_breaks,
         crate::projection::LayoutPassPhaseMetrics {
             box_tree_elapsed,
             list_marker_elapsed,
@@ -1006,12 +967,8 @@ where
             numeric_first_pass_elapsed: numeric_metrics.first_pass_elapsed,
             numeric_followup_passes_elapsed: numeric_metrics.followup_passes_elapsed,
             overflow_detection_elapsed: numeric_metrics.overflow_detection_elapsed,
-            scrollbar_feedback_elapsed: numeric_metrics.scrollbar_feedback_elapsed,
             numeric_layout_pass_count: numeric_metrics.pass_count,
-            numeric_feedback_invalidated_node_count: numeric_metrics
-                .feedback_invalidated_node_count,
-            numeric_feedback_overflow_recomputed_node_count: numeric_metrics
-                .feedback_overflow_recomputed_node_count,
+            subtree_layout_root_count: usize::from(numeric_metrics.relayout_root.is_some()),
             retained_box_count,
             pruned_source_count,
             retained_numeric_layout_hits: numeric_metrics.retained_layout_hits,
@@ -1019,37 +976,27 @@ where
             reused_overflow_projection: numeric_metrics.reused_overflow_projection,
         },
     )?;
+    if let Some(root) = numeric_metrics.relayout_root
+        && moli_trace::cpu_profile_enabled()
+    {
+        tracing::info!(target: "moli_cpu_profile", stage = "layout_subtree_publish", ?root,
+            inline_preparation_us = inline_preparation_elapsed.as_micros(),
+            publication_us = result.metrics.projection_elapsed.as_micros());
+    }
     result.tree.svg_viewports = svg_viewports;
     Ok(result)
 }
 
-/// Resolves `overflow:auto` with a monotonic browser-style feedback loop.
-///
-/// The first iteration lays out without an automatic gutter. If overflow
-/// reveals a scrollbar, its gutter changes the available space and the
-/// affected box must be laid out again; that gutter can in turn reveal the
-/// perpendicular scrollbar. An axis is only ever revealed, never hidden, so
-/// each box/axis changes at most once and the loop converges.
-///
-/// Every iteration enters Taffy through the synthetic viewport root, but that
-/// is a scheduling entry point rather than an unconditional full-tree layout.
-/// `invalidate_scrollbar_feedback` clears only changed boxes and their numeric
-/// ancestors. All other subtrees keep valid Taffy cache entries and return
-/// immediately. This is the same important boundary as Blink's corrective
-/// scrollbar relayout: pay a follow-up pass only after state changes, and only
-/// recompute the paths whose available space can have changed.
 #[derive(Default)]
 struct NumericLayoutMetrics {
     pass_count: usize,
     first_pass_elapsed: Duration,
     followup_passes_elapsed: Duration,
     overflow_detection_elapsed: Duration,
-    scrollbar_feedback_elapsed: Duration,
-    feedback_invalidated_node_count: usize,
-    feedback_overflow_recomputed_node_count: usize,
     retained_layout_hits: usize,
     reused_tree: bool,
     reused_overflow_projection: bool,
+    relayout_root: Option<crate::LayoutBoxId>,
 }
 
 impl NumericLayoutMetrics {
@@ -1058,41 +1005,19 @@ impl NumericLayoutMetrics {
         self.first_pass_elapsed += previous.first_pass_elapsed;
         self.followup_passes_elapsed += previous.followup_passes_elapsed;
         self.overflow_detection_elapsed += previous.overflow_detection_elapsed;
-        self.scrollbar_feedback_elapsed += previous.scrollbar_feedback_elapsed;
-        self.feedback_invalidated_node_count += previous.feedback_invalidated_node_count;
-        self.feedback_overflow_recomputed_node_count +=
-            previous.feedback_overflow_recomputed_node_count;
         self.retained_layout_hits += previous.retained_layout_hits;
     }
 }
 
-fn compute_world_layout_with_scrollbars<N>(
-    world: &mut crate::LayoutWorld<N>,
-    viewport: LayoutViewport,
-    frozen_scrollbars: &AutoScrollbars<N>,
+fn prepare_numeric_styles<N>(
+    world: &mut LayoutWorld<N>,
     reuse_numeric_layout: bool,
-    mut invalidated: Vec<crate::LayoutBoxId>,
-) -> Result<(NumericLayoutMetrics, Option<OverflowProjection>), LayoutError>
-where
+    invalidated: &mut Vec<crate::LayoutBoxId>,
+) where
     N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
 {
     let root_id = world.root;
     let defining_body = world.viewport_scroll_policy.defining_body();
-    let scrollbars_hidden = world.environment.scrollbars_hidden;
-    world
-        .viewport_scroll_policy
-        .prepare_scrollbar_layout(scrollbars_hidden);
-    for axis in SCROLLBAR_AXES {
-        if !scrollbars_hidden
-            && frozen_scrollbars
-                .0
-                .contains(&(ScrollbarOwner::Viewport, axis))
-        {
-            world
-                .viewport_scroll_policy
-                .reveal_auto_scrollbar(axis, true);
-        }
-    }
     for (id, layout_box) in world.boxes.keyed_mut() {
         if reuse_numeric_layout
             && (layout_box.inline_formatting_context
@@ -1100,10 +1025,7 @@ where
                 // Grid track details and table used geometry belong to this
                 // numeric pass even when box construction was retained.
                 || layout_box.style.display().is_grid_container()
-                || crate::table::is_table_root(layout_box.kind)
-                || SCROLLBAR_AXES
-                    .into_iter()
-                    .any(|axis| layout_box.style.auto_scrollbar_revealed(axis)))
+                || crate::table::is_table_root(layout_box.kind))
         {
             invalidated.push(id);
         }
@@ -1112,166 +1034,91 @@ where
         } else if defining_body == Some(id) {
             layout_box.style.prepare_viewport_defining_body_layout();
         } else {
-            layout_box
-                .style
-                .prepare_scrollbar_layout(false, scrollbars_hidden);
-            if !scrollbars_hidden
-                && !frozen_scrollbars.0.is_empty()
-                && let Some(owner) = ScrollbarOwner::for_box(layout_box)
-            {
-                for axis in SCROLLBAR_AXES {
-                    if frozen_scrollbars.0.contains(&(owner, axis)) {
-                        layout_box.style.reveal_auto_scrollbar(axis, false, true);
-                    }
-                }
-            }
+            layout_box.prepare_element_overflow();
         }
     }
+}
 
-    let mut metrics = NumericLayoutMetrics::default();
-    let phase_started = Instant::now();
+fn compute_print_layout<N>(
+    world: &mut LayoutWorld<N>,
+    request: LayoutPassRequest,
+) -> Result<(NumericLayoutMetrics, Option<Box<crate::PrintBreaks>>), LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + Hash,
+{
+    use crate::{PrintBreaks, print::PrintMarginTrims, taffy_tree::reset_full_numeric_layout};
+
+    let viewport = request.viewport;
+    let started = Instant::now();
+    let prepared = prepare_world_layout(world, viewport, false)?;
+    compute_full_numeric_layout(world, viewport, &prepared);
+    let mut metrics = NumericLayoutMetrics {
+        pass_count: 1,
+        first_pass_elapsed: started.elapsed(),
+        ..NumericLayoutMetrics::default()
+    };
+    if !request.requests_pagination() {
+        return Ok((metrics, None));
+    }
+    let mut trims = PrintMarginTrims::default();
+    let mut breaks = PrintBreaks::collect(world, Some(&mut trims));
+    if trims.apply(world) {
+        let started = Instant::now();
+        reset_full_numeric_layout(world);
+        compute_full_numeric_layout(world, viewport, &prepared);
+        metrics.pass_count += 1;
+        metrics.followup_passes_elapsed = started.elapsed();
+        breaks = PrintBreaks::collect(world, None);
+    }
+    Ok((metrics, Some(Box::new(breaks))))
+}
+
+fn compute_screen_layout<N>(
+    world: &mut LayoutWorld<N>,
+    viewport: PaintViewport,
+    reuse_numeric_layout: bool,
+    invalidated: &[crate::LayoutBoxId],
+) -> Result<(NumericLayoutMetrics, Option<OverflowProjection>), LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + Hash,
+{
+    let started = Instant::now();
     let mut prepared = prepare_world_layout(world, viewport, reuse_numeric_layout)?;
     if reuse_numeric_layout {
         world.track_retained_cache_reads();
-        // Preserve local geometry for cache hits. Recompute the root under
-        // the viewport's initial gutter state, which can differ between passes.
-        prepared.invalidate_cached_layout_paths(world, &invalidated, true);
+        prepared.invalidate_cached_layout_paths(world, invalidated);
     }
-    metrics.reused_tree = prepared.reused_tree;
-    let preparation_elapsed = phase_started.elapsed();
-    let mut overflow_projection = prepared
+
+    let mut overflow = prepared
         .tree
         .overflow
         .take()
         .filter(|_| reuse_numeric_layout)
         .map(|projection| *projection);
-    let mut pending_feedback_seeds: Vec<_> = std::mem::take(&mut prepared.tree.overflow_dirty)
-        .into_iter()
-        .collect();
-    if overflow_projection.is_some() {
-        // The viewport and prior auto-gutter boxes were reset before this
-        // iteration. Their local geometry may change even on a cache hit.
-        pending_feedback_seeds.push(root_id);
-        pending_feedback_seeds.extend(invalidated);
+    if overflow.is_some() {
+        world.begin_numeric_layout_tracking();
     }
-    metrics.reused_overflow_projection = overflow_projection.is_some();
-    loop {
-        metrics.pass_count = metrics.pass_count.saturating_add(1);
-        let phase_started = Instant::now();
-        let mut touched = compute_prepared_world_layout(world, viewport, &mut prepared);
-        let elapsed = phase_started.elapsed();
-        if metrics.pass_count == 1 {
-            metrics.first_pass_elapsed = preparation_elapsed + elapsed;
-        } else {
-            metrics.followup_passes_elapsed += elapsed;
-        }
-        // Hidden controls cannot introduce an automatic gutter. Final output
-        // projection still computes scroll extents, so this demand needs no
-        // scrollbar-feedback overflow projection or corrective numeric pass.
-        if scrollbars_hidden {
-            if let Some(projection) = &mut overflow_projection {
-                let phase_started = Instant::now();
-                touched.append(&mut pending_feedback_seeds);
-                let affected = projection.refresh(world, viewport, &touched);
-                metrics.feedback_overflow_recomputed_node_count += affected.len();
-                metrics.overflow_detection_elapsed += phase_started.elapsed();
-            }
-            break;
-        }
-        let phase_started = Instant::now();
-        touched.append(&mut pending_feedback_seeds);
-        let candidates = if let Some(projection) = overflow_projection.as_mut() {
-            let affected = projection.refresh(world, viewport, &touched);
-            metrics.feedback_overflow_recomputed_node_count = metrics
-                .feedback_overflow_recomputed_node_count
-                .saturating_add(affected.len());
-            affected
-        } else {
-            let projection = OverflowProjection::new(world, viewport);
-            let candidates = (0..projection.len())
-                .map(crate::LayoutOutputBoxId::from_index)
-                .collect();
-            overflow_projection = Some(projection);
-            candidates
-        };
-        let projection = overflow_projection
-            .as_ref()
-            .expect("overflow projection is initialized above");
-        let candidates = candidates
-            .into_iter()
-            .map(|id| {
-                let index = id.index();
-                (
-                    world.boxes.id_at(index),
-                    projection.overflowing_axes(world, index),
-                )
-            })
-            .collect::<Vec<_>>();
-        metrics.overflow_detection_elapsed += phase_started.elapsed();
-        let phase_started = Instant::now();
-        let mut viewport_changed = false;
-        let mut changed_boxes = Vec::new();
-        for (id, (overflow_x, overflow_y)) in candidates {
-            if id == root_id {
-                viewport_changed |= world
-                    .viewport_scroll_policy
-                    .reveal_auto_scrollbar(LayoutScrollbarAxis::Horizontal, overflow_x);
-                viewport_changed |= world
-                    .viewport_scroll_policy
-                    .reveal_auto_scrollbar(LayoutScrollbarAxis::Vertical, overflow_y);
-                continue;
-            }
-            if defining_body == Some(id) {
-                continue;
-            }
-            let layout_box = &mut world.boxes[id];
-            let mut box_changed = layout_box.style.reveal_auto_scrollbar(
-                LayoutScrollbarAxis::Horizontal,
-                false,
-                overflow_x,
-            );
-            box_changed |= layout_box.style.reveal_auto_scrollbar(
-                LayoutScrollbarAxis::Vertical,
-                false,
-                overflow_y,
-            );
-            if box_changed {
-                changed_boxes.push(id);
-            }
-        }
-        let changed = viewport_changed || !changed_boxes.is_empty();
-        if changed {
-            // Do not clear the whole Taffy tree here. Although the next call to
-            // `compute_prepared_world_layout` starts at the root, untouched
-            // branches remain cache hits; only these boxes and their ancestor
-            // paths participate in the corrective numeric layout.
-            metrics.feedback_invalidated_node_count = metrics
-                .feedback_invalidated_node_count
-                .saturating_add(prepared.invalidate_cached_layout_paths(
-                    world,
-                    &changed_boxes,
-                    viewport_changed,
-                ));
-            pending_feedback_seeds.extend(changed_boxes.iter().copied());
-            if viewport_changed {
-                pending_feedback_seeds.push(root_id);
-            }
-        }
-        metrics.scrollbar_feedback_elapsed += phase_started.elapsed();
-        if !changed {
-            break;
-        }
+    compute_full_numeric_layout(world, viewport, &prepared);
+
+    let mut metrics = NumericLayoutMetrics {
+        pass_count: 1,
+        first_pass_elapsed: started.elapsed(),
+        reused_tree: prepared.reused_tree,
+        reused_overflow_projection: overflow.is_some(),
+        ..NumericLayoutMetrics::default()
+    };
+    if let Some(projection) = &mut overflow {
+        let started = Instant::now();
+        let mut touched = world.finish_numeric_layout_tracking();
+        touched.extend(prepared.tree.overflow_dirty.drain());
+        touched.extend_from_slice(invalidated);
+        projection.refresh(world, viewport, &touched);
+        metrics.overflow_detection_elapsed = started.elapsed();
     }
+    prepared.tree.overflow_dirty.clear();
     if world.inline_numeric_reuse.is_some() {
         world.numeric_tree = Some(prepared.tree);
     }
     metrics.retained_layout_hits = world.finish_retained_cache_reads();
-    Ok((metrics, overflow_projection))
-}
-
-fn css_viewport_dimension(value: f32) -> u32 {
-    if !value.is_finite() {
-        return 0;
-    }
-    value.round().clamp(0.0, u32::MAX as f32) as u32
+    Ok((metrics, overflow))
 }

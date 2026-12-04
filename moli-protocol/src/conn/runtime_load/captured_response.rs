@@ -193,12 +193,14 @@ impl CdpConnection {
         &mut self,
         token: Option<&DocumentNavigationToken>,
         navigation: &NavigationDispatchState,
-        head: ResponseHead,
+        mut head: ResponseHead,
         body: CapturedBody,
         network_observation_journal: NetworkObservationJournal,
         body_progress_source: MainDocumentBodyProgressSource,
+        interception: Option<InterceptedResponseKind<'_>>,
     ) -> Result<PreparedCapturedNavigationResponse> {
-        let load_inputs = self.navigation_load_inputs_for_navigation(token, navigation)?;
+        let load_inputs =
+            self.prepare_navigation_response_head(token, navigation, &mut head, interception)?;
         Ok(self.prepare_captured_navigation_response_with_load_inputs(
             &navigation.owner,
             load_inputs,
@@ -212,35 +214,14 @@ impl CdpConnection {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_synthetic_navigation_response(
         &mut self,
-        token: Option<&DocumentNavigationToken>,
         navigation: &NavigationDispatchState,
-        final_url: Url,
-        response_status: u16,
-        response_headers: Vec<(String, Vec<u8>)>,
+        load_inputs: TargetNavigationLoadInputs,
+        head: ResponseHead,
         response_body: CapturedBody,
-        initial_request_cookie_report: Option<StoredCookieQueryReport>,
-        network_observation_journal: NetworkObservationJournal,
-        body_progress_source: MainDocumentBodyProgressSource,
-    ) -> Result<PreparedCapturedNavigationResponse> {
-        let load_inputs = self.navigation_load_inputs_for_navigation(token, navigation)?;
-        let head = ResponseHead {
-            status_text: None,
-            cookie_set_reports: load_inputs
-                .store_response_cookie_reports(&final_url, &response_headers)?,
-            final_url,
-            status: response_status,
-            headers: response_headers,
-            request_cookie_report: initial_request_cookie_report,
-            redirected: false,
-            redirect_chain: Vec::new(),
-            from_cache: false,
-            cache_state: Default::default(),
-            negotiated_http_version: None,
-        };
-        Ok(self.prepare_captured_navigation_response_with_load_inputs(
+    ) -> PreparedCapturedNavigationResponse {
+        self.prepare_captured_navigation_response_with_load_inputs(
             &navigation.owner,
             load_inputs,
             navigation.requested_url.clone(),
@@ -248,9 +229,67 @@ impl CdpConnection {
             navigation.request_headers.clone(),
             head,
             response_body,
-            network_observation_journal,
-            body_progress_source,
-        ))
+            NetworkObservationJournal::default(),
+            MainDocumentBodyProgressSource::default(),
+        )
+    }
+
+    pub(crate) fn prepare_synthetic_navigation_head(
+        &mut self,
+        token: Option<&DocumentNavigationToken>,
+        navigation: &NavigationDispatchState,
+        final_url: Url,
+        response_status: u16,
+        response_headers: Vec<(String, Vec<u8>)>,
+        request_cookie_report: Option<StoredCookieQueryReport>,
+    ) -> Result<(TargetNavigationLoadInputs, ResponseHead)> {
+        let mut head = ResponseHead {
+            status_text: None,
+            cookie_set_reports: Vec::new(),
+            final_url,
+            status: response_status,
+            headers: response_headers,
+            request_cookie_report,
+            redirected: !navigation.redirect_chain.is_empty(),
+            redirect_chain: navigation.redirect_chain.clone(),
+            from_cache: false,
+            cache_state: Default::default(),
+            negotiated_http_version: None,
+        };
+        let load_inputs = self.prepare_navigation_response_head(
+            token,
+            navigation,
+            &mut head,
+            Some(InterceptedResponseKind::Fulfill),
+        )?;
+        Ok((load_inputs, head))
+    }
+
+    fn prepare_navigation_response_head(
+        &mut self,
+        token: Option<&DocumentNavigationToken>,
+        navigation: &NavigationDispatchState,
+        head: &mut ResponseHead,
+        interception: Option<InterceptedResponseKind<'_>>,
+    ) -> Result<TargetNavigationLoadInputs> {
+        let load_inputs = self.navigation_load_inputs_for_navigation(token, navigation)?;
+        if let Some(kind) = interception {
+            let client =
+                self.ensure_resource_request_client_for_navigation_load_inputs(&load_inputs)?;
+            let reports = apply_intercepted_navigation_response_effects(
+                &client,
+                &load_inputs,
+                &navigation.requested_url,
+                &navigation.request_method,
+                &head.final_url,
+                head.status,
+                &head.headers,
+                &head.redirect_chain,
+                kind,
+            )?;
+            head.cookie_set_reports.extend(reports);
+        }
+        Ok(load_inputs)
     }
 
     #[allow(clippy::too_many_arguments)]

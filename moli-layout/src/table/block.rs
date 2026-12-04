@@ -36,6 +36,13 @@ fn block_sum(mode: WritingMode, rect: Rect<f32>) -> f32 {
 }
 
 impl TableContext {
+    fn cell_inline_size(&self, cell: TableCell) -> f32 {
+        self.column_sizes[cell.column..cell.column + cell.column_span]
+            .iter()
+            .sum::<f32>()
+            + self.inline_border_spacing * cell.column_span.saturating_sub(1) as f32
+    }
+
     pub(super) fn align_row_baselines<N>(
         &self,
         world: &mut LayoutWorld<N>,
@@ -78,6 +85,7 @@ impl TableContext {
         &mut self,
         world: &mut LayoutWorld<N>,
         inputs: LayoutInput,
+        mut measured_sizes: Option<&mut MeasuredSizes>,
     ) -> LayoutInput
     where
         N: Copy + Debug + Eq + Hash,
@@ -209,10 +217,7 @@ impl TableContext {
                 LayoutInlineAlignment::Baseline
             ) && authored_style.align_content().keyword()
                 == taffy::AlignContentKeyword::Normal;
-            let inline = self.column_sizes[cell.column..cell.column + cell.column_span]
-                .iter()
-                .sum::<f32>()
-                + self.inline_border_spacing * cell.column_span.saturating_sub(1) as f32;
+            let inline = self.cell_inline_size(cell);
             let measure_inputs = LayoutInput {
                 known_dimensions: mode.to_physical(LogicalSize {
                     inline_size: Some(inline),
@@ -249,9 +254,10 @@ impl TableContext {
             let mut wrapper = TableTreeWrapper {
                 world,
                 context: self,
+                measured_sizes: measured_sizes.as_deref_mut(),
             };
-            let output = wrapper.with_grid_cell_style(index, |world, cell| {
-                world.measure_complete_layout(cell.to_taffy(), measure_inputs)
+            let output = wrapper.with_grid_cell_style(index, |world, cell, measured_sizes| {
+                world.measure_complete_layout(cell.to_taffy(), measure_inputs, measured_sizes)
             });
             self.cell_layouts[index]
                 .style
@@ -375,6 +381,17 @@ impl TableContext {
         for index in 0..self.structure.cells.len() {
             let cell = self.structure.cells[index];
             let layout = self.cell_layouts[index].block_layout.unwrap();
+            if let Some(sizes) = &mut measured_sizes {
+                // The solved tracks give the cell's used size during a probe,
+                // before Grid would normally place the cell.
+                sizes.insert(
+                    cell.id,
+                    mode.to_physical(LogicalSize {
+                        inline_size: self.cell_inline_size(cell),
+                        block_size: layout.size,
+                    }),
+                );
+            }
             let Some(baseline) = layout.baseline else {
                 continue;
             };
@@ -383,10 +400,7 @@ impl TableContext {
                 *ascent = Some(ascent.unwrap_or(0.0).max(baseline));
                 continue;
             }
-            let inline = self.column_sizes[cell.column..cell.column + cell.column_span]
-                .iter()
-                .sum::<f32>()
-                + self.inline_border_spacing * cell.column_span.saturating_sub(1) as f32;
+            let inline = self.cell_inline_size(cell);
             let measure_inputs = LayoutInput {
                 known_dimensions: Size {
                     width: Some(inline),
@@ -415,9 +429,17 @@ impl TableContext {
             let mut wrapper = TableTreeWrapper {
                 world,
                 context: self,
+                measured_sizes: measured_sizes.as_deref_mut(),
             };
-            let output = wrapper.with_grid_cell_style(index, |world, cell| {
-                layout_cell(world, cell, measure_inputs, mode, Some(layout))
+            let output = wrapper.with_grid_cell_style(index, |world, cell, measured_sizes| {
+                layout_cell(
+                    world,
+                    cell,
+                    measure_inputs,
+                    mode,
+                    Some(layout),
+                    measured_sizes,
+                )
             });
             self.cell_layouts[index]
                 .block_layout
@@ -553,12 +575,17 @@ pub(super) fn layout_cell<N>(
     mut inputs: LayoutInput,
     mode: WritingMode,
     layout: Option<CellBlockLayout>,
+    measured_sizes: Option<&mut MeasuredSizes>,
 ) -> LayoutOutput
 where
     N: Copy + Debug + Eq + Hash,
 {
     let Some(layout) = layout else {
-        return world.compute_child_layout(cell.to_taffy(), inputs);
+        return world.compute_child_layout_with_measurements(
+            cell.to_taffy(),
+            inputs,
+            measured_sizes,
+        );
     };
     set_block(mode, &mut inputs.parent_size, None);
     set_block(mode, &mut inputs.known_dimensions, Some(layout.size));
@@ -573,7 +600,7 @@ where
         .table_cell_percentage_height
         .replace((cell, layout.definite));
     let mut output = if inputs.run_mode == RunMode::ComputeSize {
-        world.measure_complete_layout(cell.to_taffy(), inputs)
+        world.measure_complete_layout(cell.to_taffy(), inputs, measured_sizes)
     } else {
         world.compute_child_layout(cell.to_taffy(), inputs)
     };

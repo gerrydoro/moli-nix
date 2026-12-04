@@ -647,6 +647,58 @@ fn realtime_screenshot_uses_published_geometry_without_a_screencast() {
 }
 
 #[test]
+fn realtime_screenshot_rebuilds_only_the_dirty_child_document() {
+    run_page_vm_large_stack_async_test("realtime-screenshot-local-child", || async move {
+        let loader = crate::network::ResourceRequestClient::new(&FetchConfig::default()).unwrap();
+        let (mut page, _, _) = page_vm_with_bound_task_sources_and_owner_wake(
+            &loader,
+            Url::parse("https://example.com/realtime-screenshot-child").unwrap(),
+        );
+        page.layout_configuration.policy = LayoutPolicy::Realtime;
+        page.vm_mut().set_layout_policy(LayoutPolicy::Realtime);
+        page.set_scrollbars_hidden(true).unwrap();
+        page.set_viewport_surface(Some(crate::protocol_types::ViewportSurface {
+            inner_width: 48,
+            inner_height: 40,
+            device_pixel_ratio: 1.0,
+            ..Default::default()
+        }))
+        .unwrap();
+        page.vm_mut().eval(r#"
+            document.body.style.margin = '0';
+            document.body.innerHTML = '<iframe id=frame style="display:block;width:40px;height:40px;border:0"></iframe>';
+        "#).unwrap();
+        materialize_child_realm_through_page_turn_for_test(&mut page, "frame").unwrap();
+        page.vm_mut().eval(r#"
+            const doc = frame.contentDocument;
+            doc.body.style.margin = '0';
+            doc.body.innerHTML = '<div id=target style="width:4px;height:20px;background:red"></div>';
+        "#).unwrap();
+        run_opportunity(&mut page, &loader).await.unwrap();
+        let host = page.vm().context_host_weak_for_test().upgrade().unwrap();
+        let child = {
+            let host = host.borrow();
+            let frame = host.dom_host().element_handle_by_id("frame").unwrap();
+            host.child_browsing_context_document_handle(frame).unwrap()
+        };
+        page.vm_mut().eval("frame.contentDocument.getElementById('target').style.cssText='width:20px;height:20px;background:lime'").unwrap();
+        let RendererCaptureScreenshotReply::Captured(image) = page
+            .capture_screenshot(RendererCaptureScreenshotRequest::viewport_png())
+            .unwrap()
+        else {
+            panic!("expected a screenshot");
+        };
+        let pixels = moli_image::decode_png(&image.bytes).unwrap();
+        let position = (4 * 48 + 12) * 4;
+        assert_eq!(&pixels.rgba[position..position + 4], &[0, 255, 0, 255]);
+        assert_eq!(
+            host.borrow().last_realtime_layout_documents_for_test(),
+            std::collections::HashSet::from([child])
+        );
+    });
+}
+
+#[test]
 fn realtime_screenshot_loads_replaced_border_image_after_geometry_read() {
     use crate::runtime::tests::spawn_owner_wake_gated_binary_server_with_content_type;
     use std::time::Duration;
@@ -986,7 +1038,8 @@ fn realtime_screencast_reuses_published_scroll_and_matches_fresh_pixels() {
             const child = frame.contentDocument;
             child.documentElement.style.margin = '0';
             child.body.style.cssText = 'margin:0;height:350px;background:linear-gradient(orange,purple)';
-            child.body.textContent = 'Child';
+            child.body.innerHTML = 'Child<iframe id="nested" style="position:absolute;left:5px;top:10px;width:24px;height:18px;border:0;transform:translateX(2px)"></iframe>';
+            child.getElementById('nested').contentDocument.body.style.cssText = 'margin:0;background:lime';
         "#).unwrap();
 
         let session = RendererScreencastPaintSession::default();
@@ -1006,6 +1059,11 @@ fn realtime_screencast_reuses_published_scroll_and_matches_fresh_pixels() {
             )
         };
         let (initial_pixels, mut known) = capture(&mut page, &session, None);
+        let nested_pixel = (64 * 160 + 95) * 4;
+        assert_eq!(
+            &initial_pixels[nested_pixel..nested_pixel + 4],
+            &[0, 255, 0, 255]
+        );
         let builds = page.vm().layout_pass_observability_for_test().1;
         let scroll_steps = [
             "scrollTo(0,18);scroller.scrollTop=9;frame.contentWindow.scrollTo(0,11)",
@@ -1074,5 +1132,24 @@ fn realtime_screencast_reuses_published_scroll_and_matches_fresh_pixels() {
             moli_image::decode_png(&fresh.bytes).unwrap().rgba,
             after_style
         );
+
+        let session = RendererScreencastPaintSession::default();
+        let (before_eviction, _) = capture(&mut page, &session, None);
+        let nested_owner = {
+            let host = host.borrow();
+            let frame = host.dom_host().element_handle_by_id("frame").unwrap();
+            let child = host.child_browsing_context_document_handle(frame).unwrap();
+            let nested = host
+                .dom_host()
+                .element_handle_by_id_in_subtree(child, "nested")
+                .unwrap();
+            host.current_child_document_task_owner(nested).unwrap()
+        };
+        let builds = page.vm().layout_pass_observability_for_test().1;
+        host.borrow()
+            .retire_realtime_layout_working_set_for_test(nested_owner);
+        let (after_eviction, _) = capture(&mut page, &session, None);
+        assert_eq!(after_eviction, before_eviction);
+        assert_eq!(page.vm().layout_pass_observability_for_test().1, builds + 1);
     });
 }

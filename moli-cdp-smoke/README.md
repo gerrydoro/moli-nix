@@ -820,8 +820,10 @@ Covered well:
   hosted process runs with `MOLI_BLOCK_HOST_FILE_ACCESS=1` and
   `--disable-web-security`. Both processes exercise actual file fixtures through
   CDP file input, drag and drop, and the browser and page download directory
-  commands. The hosted process must reject those commands before files are
-  attached, drop events are delivered, or directories are created.
+  commands. The hosted process acknowledges `Browser.setDownloadBehavior`
+  and `Page.setDownloadBehavior` with client paths and ignores those settings.
+  This lets Playwright initialize and use a page. File input and drag-and-drop
+  requests with client paths return a policy error before delivery.
   With `--endpoint`, point the group at a Moli instance with host file access
   blocked for the URL rejection checks. These checks require an exact
   session-routed `Page.navigate`
@@ -864,10 +866,10 @@ Covered well:
   until a screenshot or new screencast frame refreshes it. The tall-page fixture
   checks the first full-page image's height and bottom pixels, then repeats the
   full-page capture. It sets `scrollbar-width: none` explicitly to match
-  Playwright's Chromium `--hide-scrollbars` launch default. With visible native
-  scrollbars, both Chromium and Moli produce a 305px-wide full-page capture for
-  this narrow-content, 320px-viewport fixture. Empty clips remain invalid
-  regardless of layout state.
+  Playwright's Chromium `--hide-scrollbars` launch default. With scrollbars
+  enabled, this narrow-content fixture uses a 320px-wide full-page capture in
+  Moli and a 305px-wide capture in the Linux Chromium reference with classic
+  scrollbars. Empty clips remain invalid regardless of layout state.
   CLI `moli fetch --layout --dump screenshot_full` directly requests full-document
   output and works on the first capture without a DOM-size preflight.
   The four first-capture modes were checked with the same test against
@@ -944,22 +946,12 @@ Covered well:
 - Chromium-derived proxy authentication coverage uses a real local proxy and per-browser-context proxy configuration. HTTP Basic authentication must expose the initial unauthenticated target request headers and final `200` response through ExtraInfo without leaking `Proxy-Authorization`; an HTTPS `CONNECT` challenge canceled through Fetch must expose proxy origin, a `407` response with `hasExtraInfo=false`, and `Network.loadingFailed` without treating CONNECT headers as target-request ExtraInfo.
 - Parser-discovered external script, link stylesheet, and parser-created `@import` stylesheet observation plus `Network.getResponseBody`; configured `20,000,000 / 2,000,000` inspector-cache budgets retain a small body while a `2,000,001`-byte body keeps its request identity and repeatedly returns the inspector-cache eviction error.
 - Classic WebSocket echo, WebSocket `Network.webSocket*` events, and blocked WebSocket handshake behavior.
-- The focused `classic-scrollbar` group compares Chromium and Moli for
-  block/flex/grid `stable both-edges` numeric sizing, default-visible root
-  stable gutters, body hidden/auto/clip viewport overflow propagation,
-  `overflow-body-propagation-003`'s `display:contents` exclusion, and an overlay
-  that occludes a lower painted scrollbar. The numeric matrix additionally
-  covers padding/border with both box-sizing modes, auto/min/max block sizing,
-  aspect-ratio, and physical top/bottom gutters in `vertical-rl`. Block, flex,
-  and grid cases also assert that leading `both-edges` gutters neither create a
-  phantom `scrollWidth`/`scrollHeight` nor inflate a real overflow range. It
-  also verifies Moli's consume-only scrollbar corner and screenshot-triggered layout freshness.
-  The final workflow was calibrated on 2026-08-22 against the headed Xvfb
-  build `~/chromium/src/out/Default/chrome` (`Chrome/147.0.7709.0`) and then
-  extended with the physical-inset matrix on 2026-08-23 against that same
-  executable before passing unchanged against Moli. Chromium/Xvfb routes raw-CDP clicks on its
-  native scrollbar corner through DOM input, so only that control-consumption
-  assertion remains Moli-specific.
+- The `scrollbar-layout` group checks Moli's overlay scrollbars and Chromium's
+  platform scrollbars. It covers block/flex/grid sizing, viewport overflow
+  propagation, nested and RTL controls, authored colors, and screenshot and
+  mouse input order. Moli's cases verify that overlay scrollbars preserve
+  client geometry and that transparent tracks and intersections pass input
+  through to the page.
 - Chromium-calibrated transformed-iframe input routing through raw CDP: exact
   used child viewports, hover/click/wheel targets and child-local coordinates,
   overflow-container scrolling, focus chains, and cross-frame mouseout
@@ -1026,7 +1018,7 @@ Important gaps:
 - Navigation/lifecycle variants: popup target creation is covered through Target events, Puppeteer `waitForTarget()`, and Playwright `page.expect_popup()`; named popup targets reuse an existing CDP target instead of creating duplicates; reserved `_self` / `_top` / `_parent` popup targets navigate the current page in the current simplified top-level model. `window.open()` now returns a non-null WindowProxy projection. JavaScript dialogs block the invoking script until an automation client accepts or dismisses them, and prompt return values plus opening/closing protocol fields are covered. Remaining gaps are full WindowProxy/opener scripting behavior, background popup document load/activation after named-target reuse, native browser dialog UI, sharper `wait_until` edge cases, same-document history entry precision, and target lifecycle edge cases.
 - Navigation response precision: Puppeteer selector-backed DOM activation completes and updates `page.url()`, while the smoke records whether `waitForNavigation()` exposes the committed document response. `page.goto()` and `page.reload()` response objects are required separately. Coordinate `page.click()` is supported when the server runs with `--layout`; Mock policy still fails explicitly.
 - Same-document navigation precision: Puppeteer `page.waitForNavigation()` is now covered for hash-only and History API navigation through renderer-produced `Page.navigatedWithinDocument` events. Remaining precision work is deeper history traversal/back-forward entry parity and Navigation API interception-style same-document reasons.
-- Screenshot/layout/emulation: raw full-page/clip/node screenshots and raster-backed `Page.printToPDF` are covered, including base64/stream transfer, pagination, page ranges, orientation, print media, and background control. Header/footer templates, CSS page-size preference, tagged PDFs, document outlines, vector/text-preserving output, richer device-scale behavior, and more accurate layout metrics remain gaps. The Chrome `chrome://inspect` command menu is a separate DevTools-frontend concern and does not advertise Moli's screenshot capability.
+- Screenshot/layout/emulation: raw full-page/clip/node screenshots and native `Page.printToPDF` are covered, including base64/stream transfer, pagination, page ranges, orientation, print media, and background control. Header/footer templates, tagged PDFs, document outlines, richer device-scale behavior, and more accurate layout metrics remain gaps. The Chrome `chrome://inspect` command menu is a separate DevTools-frontend concern and does not advertise Moli's screenshot capability.
 - Wider network matrix: broader digest/multi-round proxy auth challenge variants, font/preload resource types, parser-discovered resource interception, and broader response-stage coverage beyond the current page/popup fetch/XHR response-stage smoke.
 - Storage/profile depth: cookie delete/clear/domain/path/SameSite, persistent profile writeback, storage partition boundaries, and deeper IndexedDB flows.
 - Worker/frame target depth: module-worker target lifecycle, nested DedicatedWorker targets, broader worker exception/debugger coverage, iframe subresource attribution, and future per-frame realm boundaries remain. DedicatedWorker now has first-layer CDP target/runtime/console/lifecycle coverage; SharedWorker has first-layer target/runtime/log/profiler and page-side reuse smoke, but both still need richer error matrices.

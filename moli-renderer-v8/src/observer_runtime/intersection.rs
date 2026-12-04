@@ -6,15 +6,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use moli_layout::{LayoutIntersectionGeometry, LayoutRect, LayoutTransform2D};
+
 use crate::{
     dom::native::{DomHost, NativeNodeId},
     native_bridge::PageScriptHost,
 };
 
 use super::{
-    IntersectionEntryMetrics, IntersectionObserverOptions, LastReportedIntersection, ObserverStore,
-    RootlessIntersectionGeometryCache, mock_intersection_entry_metrics, queue_intersection_entry,
-    target_is_intersection_observable, threshold_adjusted_is_intersecting, thresholds_crossed,
+    IntersectionEntryMetrics, IntersectionObserverOptions, IntersectionRectData,
+    LastReportedIntersection, ObserverStore, RootlessIntersectionGeometryCache,
+    mock_intersection_entry_metrics, queue_intersection_entry, target_is_intersection_observable,
+    threshold_adjusted_is_intersecting, thresholds_crossed,
 };
 
 struct IntersectionObserverCheckInput {
@@ -95,6 +98,52 @@ struct IntersectionCheckResult {
 pub(super) struct CompletedIntersectionCheckBatch {
     results: Vec<IntersectionCheckResult>,
     geometry_cache: RootlessIntersectionGeometryCache,
+}
+
+struct EmbeddedIntersectionGeometry {
+    path: Option<EmbeddedIntersectionPath>,
+    expose_root_bounds: bool,
+}
+
+struct EmbeddedIntersectionPath {
+    /// Child-to-parent transform and layout geometry at each frame boundary.
+    ancestors: Vec<(LayoutTransform2D, LayoutIntersectionGeometry)>,
+    root_to_target: LayoutTransform2D,
+}
+
+impl EmbeddedIntersectionGeometry {
+    fn for_document(runtime: &PageScriptHost, document: NativeNodeId) -> Self {
+        Self {
+            path: Self::ancestor_geometry(runtime, document),
+            expose_root_bounds: runtime.document_shares_top_origin(document),
+        }
+    }
+
+    fn ancestor_geometry(
+        runtime: &PageScriptHost,
+        mut document: NativeNodeId,
+    ) -> Option<EmbeddedIntersectionPath> {
+        let mut root_to_target = LayoutTransform2D::IDENTITY;
+        let mut ancestors = Vec::new();
+        for _ in 0..32 {
+            if document == runtime.document_handle() {
+                return root_to_target
+                    .is_finite()
+                    .then_some(EmbeddedIntersectionPath {
+                        ancestors,
+                        root_to_target,
+                    });
+            }
+            let (frame, parent, placement) = runtime.published_frame_placement(document)?;
+            root_to_target = root_to_target.concatenate(placement.parent_to_child()?);
+            let geometry = runtime.with_latest_layout_tree_for_document(parent, |tree| {
+                tree.intersection_geometry(frame, None)
+            })??;
+            ancestors.push((placement.child_to_parent(), geometry));
+            document = parent;
+        }
+        None
+    }
 }
 
 impl ObserverStore {
@@ -219,6 +268,7 @@ pub(super) fn compute_intersection_check_batch(
             by_document.entry(document).or_default().push(index);
         }
     }
+    let mut embedded = HashMap::new();
     for (document, indices) in by_document {
         let queries = indices
             .iter()
@@ -226,7 +276,7 @@ pub(super) fn compute_intersection_check_batch(
                 let check = &work[*index];
                 moli_layout::LayoutQuery::IntersectionGeometry {
                     target: check.target,
-                    root: check.options.root,
+                    root: check.options.root.filter(|root| *root != document),
                 }
             })
             .collect();
@@ -236,6 +286,17 @@ pub(super) fn compute_intersection_check_batch(
         } else {
             crate::native_bridge::element::published_geometry_batch(runtime, document, &queries)
         };
+        if runtime.layout_policy().is_realtime()
+            && document != runtime.document_handle()
+            && indices
+                .iter()
+                .any(|&index| work[index].options.root.is_none())
+        {
+            embedded.insert(
+                document,
+                EmbeddedIntersectionGeometry::for_document(runtime, document),
+            );
+        }
         let answers = match answers {
             Ok(answers) => answers.answers,
             // Missing frame members and inert Documents have no layout.
@@ -256,11 +317,19 @@ pub(super) fn compute_intersection_check_batch(
 
     let mut results = Vec::with_capacity(work.len());
     for check in work {
+        let embedded = if check.options.root.is_none() {
+            dom_host
+                .owner_document_handle(check.target)
+                .and_then(|document| embedded.get(&document))
+        } else {
+            None
+        };
         let metrics = real_intersection_entry_metrics(
             dom_host,
             check.target,
             &check.options,
             check.geometry.as_ref(),
+            embedded,
         );
         let should_queue = match check.previous {
             Some(previous) => thresholds_crossed(
@@ -333,49 +402,52 @@ fn real_intersection_entry_metrics(
     target: NativeNodeId,
     options: &IntersectionObserverOptions,
     geometry: Option<&moli_layout::LayoutIntersectionGeometry>,
+    embedded: Option<&EmbeddedIntersectionGeometry>,
 ) -> IntersectionEntryMetrics {
     let target_rect = geometry
         .and_then(|geometry| rect_from_quads(&geometry.target_rects))
         .unwrap_or_default();
-    let mut root_rect = geometry
-        .map(|geometry| rect_from_quad(geometry.root_rect))
+    let expose_root_bounds = embedded.is_none_or(|frame| frame.expose_root_bounds);
+    let path = embedded.and_then(|frame| frame.path.as_ref());
+    let root_geometry = path
+        .and_then(|path| path.ancestors.last())
+        .map(|(_, geometry)| geometry)
+        .or(geometry);
+    let mut root_rect = root_geometry
+        .map(|root| rect_from_quad(root.root_rect))
         .unwrap_or_default();
-    root_rect = root_rect.expand_by_margin(super::root_margin_components(
-        &options.root_margin,
-        root_rect.width,
-    ));
-    let mut clip_bounds = root_rect;
-    if geometry.is_some_and(|geometry| geometry.root_is_scroll_container) {
-        clip_bounds = clip_bounds.expand_by_margin(super::root_margin_components(
-            &options.scroll_margin,
-            clip_bounds.width,
+    if expose_root_bounds {
+        root_rect = root_rect.expand_by_margin(super::root_margin_components(
+            &options.root_margin,
+            root_rect.width,
         ));
     }
-    if let Some(geometry) = geometry {
-        for clip in &geometry.ancestor_clips {
-            let mut rect = rect_from_quad(clip.rect);
-            if clip.is_scrollport {
-                rect = rect.expand_by_margin(super::root_margin_components(
-                    &options.scroll_margin,
-                    rect.width,
-                ));
-            }
-            clip_bounds = clip_bounds.intersection_bounds(rect);
+    let with_scroll_margin = |rect: IntersectionRectData, is_scrollport: bool| {
+        if expose_root_bounds && is_scrollport {
+            rect.expand_by_margin(super::root_margin_components(
+                &options.scroll_margin,
+                rect.width,
+            ))
+        } else {
+            rect
         }
-    }
-    let observable = target_is_intersection_observable(dom_host, target, options)
-        && geometry
-            .is_some_and(|geometry| geometry.target_has_layout && geometry.root_is_layout_ancestor);
+    };
     // Layout rectangles come from the latest completed snapshot, while tree
     // connectedness is cheap owner state and must be observed live. A removed
     // target may therefore still have sampled geometry, but it no longer has
     // an intersection with the current document.
-    let intersection_rect = if observable {
-        target_rect.intersection(clip_bounds)
-    } else {
-        Default::default()
-    };
-    let raw_is_intersecting = observable && target_rect.intersects_or_touches(clip_bounds);
+    let intersection = geometry
+        .filter(|geometry| {
+            geometry.target_has_layout
+                && geometry.root_is_layout_ancestor
+                && (embedded.is_none() || path.is_some())
+                && target_is_intersection_observable(dom_host, target, options)
+        })
+        .and_then(|geometry| {
+            clip_intersection(target_rect, geometry, root_rect, path, with_scroll_margin)
+        });
+    let raw_is_intersecting = intersection.is_some();
+    let intersection_rect = intersection.unwrap_or_default();
     let ratio = if target_rect.area() > 0.0 {
         (intersection_rect.area() / target_rect.area()).clamp(0.0, 1.0)
     } else if raw_is_intersecting {
@@ -391,12 +463,69 @@ fn real_intersection_entry_metrics(
         ),
         ratio,
         target_rect,
-        root_rect,
+        root_rect: expose_root_bounds.then_some(root_rect),
         intersection_rect,
     }
 }
 
-fn rect_from_quads(quads: &[moli_layout::LayoutQuad]) -> Option<super::IntersectionRectData> {
+fn clip_intersection(
+    mut intersection: IntersectionRectData,
+    geometry: &LayoutIntersectionGeometry,
+    root_rect: IntersectionRectData,
+    path: Option<&EmbeddedIntersectionPath>,
+    with_scroll_margin: impl Fn(IntersectionRectData, bool) -> IntersectionRectData,
+) -> Option<IntersectionRectData> {
+    let ancestors = path.map_or(&[][..], |path| path.ancestors.as_slice());
+    let segments = std::iter::once((LayoutTransform2D::IDENTITY, geometry)).chain(
+        ancestors
+            .iter()
+            .map(|(transform, geometry)| (*transform, geometry)),
+    );
+    for (index, (from_child, segment)) in segments.enumerate() {
+        // Clip the surviving rect in the current Document before crossing
+        // another frame boundary. Projecting the clip back to the target
+        // instead would enlarge rotated or skewed clips.
+        intersection = transform_rect(intersection, from_child);
+        let viewport = if index == ancestors.len() {
+            root_rect
+        } else {
+            rect_from_quad(segment.root_rect)
+        };
+        let mut clips = segment
+            .ancestor_clips
+            .iter()
+            .map(|clip| (rect_from_quad(clip.rect), clip.is_scrollport))
+            .chain(std::iter::once((
+                viewport,
+                segment.root_is_scroll_container,
+            )));
+        intersection = clips.try_fold(intersection, |rect, (clip, is_scrollport)| {
+            let clip = with_scroll_margin(clip, is_scrollport);
+            rect.intersects_or_touches(clip)
+                .then(|| rect.intersection(clip))
+        })?;
+    }
+    Some(path.map_or(intersection, |path| {
+        transform_rect(intersection, path.root_to_target)
+    }))
+}
+
+fn transform_rect(
+    rect: IntersectionRectData,
+    transform: LayoutTransform2D,
+) -> IntersectionRectData {
+    if transform == LayoutTransform2D::IDENTITY {
+        return rect;
+    }
+    rect_from_quad(transform.map_rect(LayoutRect::new(
+        rect.x as f32,
+        rect.y as f32,
+        rect.width as f32,
+        rect.height as f32,
+    )))
+}
+
+fn rect_from_quads(quads: &[moli_layout::LayoutQuad]) -> Option<IntersectionRectData> {
     quads
         .iter()
         .map(|quad| rect_from_quad(*quad))
@@ -405,13 +534,13 @@ fn rect_from_quads(quads: &[moli_layout::LayoutQuad]) -> Option<super::Intersect
             let y = left.y.min(right.y);
             let right_edge = (left.x + left.width).max(right.x + right.width);
             let bottom = (left.y + left.height).max(right.y + right.height);
-            super::IntersectionRectData::new(x, y, right_edge - x, bottom - y)
+            IntersectionRectData::new(x, y, right_edge - x, bottom - y)
         })
 }
 
-fn rect_from_quad(quad: moli_layout::LayoutQuad) -> super::IntersectionRectData {
+fn rect_from_quad(quad: moli_layout::LayoutQuad) -> IntersectionRectData {
     let rect = quad.bounding_rect();
-    super::IntersectionRectData::new(
+    IntersectionRectData::new(
         f64::from(rect.x),
         f64::from(rect.y),
         f64::from(rect.width),

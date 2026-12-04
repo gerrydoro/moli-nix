@@ -4,6 +4,66 @@ use crate::conn::BrowserContext;
 
 use super::*;
 
+#[tokio::test]
+async fn acknowledges_blocked_download_settings_without_applying_them() {
+    let mut fetch = moli_fetch::FetchConfig::default();
+    fetch.set_local_file_policy(moli_fetch::LocalFilePolicy::BlockHostFileAccess);
+    let mut conn = CdpConnection::new_with_fetch_config(fetch);
+    let mut context = BrowserContext::new("DownloadContext".into());
+    context.set_active_target_id("DownloadPage");
+    conn.install_browser_context_fixture_for_test(context);
+    let mut ctx = crate::testing::TestContext::from_conn(conn);
+
+    for (id, method, context) in [
+        (1, "Browser.setDownloadBehavior", None),
+        (2, "Page.setDownloadBehavior", Some("DownloadContext")),
+    ] {
+        ctx.process_async(json!({
+            "id": id,
+            "method": method,
+            "params": {
+                "behavior": "allowAndName",
+                "downloadPath": "/tmp/client-downloads",
+                "eventsEnabled": true
+            }
+        }))
+        .await;
+        ctx.expect_result(id, json!({}), None);
+        ctx.with_fixture(move |conn| {
+            assert_eq!(
+                conn.download_behavior
+                    .effective_for_browser_context(context),
+                crate::conn::BrowserDownloadBehaviorSettings::default()
+            );
+        });
+    }
+
+    ctx.with_fixture(|conn| {
+        let command = DevToolsSetDownloadBehaviorCommand {
+            context: crate::automation::AutomationContext {
+                protocol: FrontendProtocol::WebDriverBidi,
+                session_id: None,
+                target_id: None,
+                browser_context_id: None,
+            },
+            behavior: Some(crate::automation::DevToolsDownloadBehaviorSetting {
+                behavior: "allow".into(),
+                download_path: Some("/tmp/client-downloads".into()),
+                events_enabled: true,
+            }),
+            user_contexts: None,
+        };
+        assert!(matches!(
+            execute_devtools_set_download_behavior(conn, command),
+            Ok(AutomationResult::Empty)
+        ));
+        assert_eq!(
+            conn.download_behavior.effective_for_browser_context(None),
+            crate::conn::BrowserDownloadBehaviorSettings::default()
+        );
+    });
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn browser_version_ignores_runtime_identity_changes() {
     use crate::testing::TestContext;

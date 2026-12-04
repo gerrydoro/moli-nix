@@ -38,10 +38,10 @@ pub use crate::renderer::PageVmInitStage;
 pub use crate::renderer::RendererReplyBoundary;
 pub use fetch_deadline::{FetchDeadline, FetchReadinessTimeout, FetchTimeoutPhase};
 pub use moli_renderer_v8::{
-    DetachedParserScriptFetchContinuation, RendererBrowserContextRuntime,
-    RendererBrowserContextRuntimeOwner, RendererBrowserContextRuntimeOwnerAccess,
-    RendererDocumentPreparationTarget, RendererLifecycleDecider, RendererLifecycleDecision,
-    RendererLifecycleSnapshot, RendererPageReplacementTarget, RendererPageReservationToken,
+    RendererBrowserContextRuntime, RendererBrowserContextRuntimeOwner,
+    RendererBrowserContextRuntimeOwnerAccess, RendererDocumentPreparationTarget,
+    RendererLifecycleDecider, RendererLifecycleDecision, RendererLifecycleSnapshot,
+    RendererPageReplacementTarget, RendererPageReservationToken,
     RendererReservedServiceWorkerClient, RendererServiceWorkerMainResourceFetch,
     RendererSharedWorkerRuntimeDiagnostics,
 };
@@ -1440,12 +1440,7 @@ impl Browser {
         let response_headers = response.headers.clone();
         let redirected = response.redirected;
         let redirect_count = response.redirect_chain.len();
-        let navigation_redirect_chain = response
-            .redirect_chain
-            .iter()
-            .cloned()
-            .map(Into::into)
-            .collect();
+        let navigation_redirect_chain = response.redirect_chain.clone();
         let raw_body =
             external_raw_document_body_from_streaming_response_with_page_creation_progress(
                 response,

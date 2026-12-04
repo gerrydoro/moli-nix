@@ -4,9 +4,9 @@ use style::Atom;
 use taffy::{Cache, DetailedLayoutInfo, Layout, Point, Size, Style};
 
 use crate::{
-    LayoutCssImageReference, LayoutElementSemantics, LayoutError, LayoutOutputBoxId, LayoutPoint,
-    LayoutPseudo, LayoutResolvedGridTracks, LayoutScrollbarAxis, LayoutScrollbarColors,
-    LayoutScrollbarGutter, LayoutScrollbarWidth, ResolvedLayoutStyle,
+    LayoutCssImageReference, LayoutElementCategory, LayoutElementSemantics, LayoutError,
+    LayoutFormControlKind, LayoutOutputBoxId, LayoutPoint, LayoutPseudo, LayoutScrollbarAxis,
+    LayoutScrollbarColors, LayoutScrollbarWidth, ResolvedLayoutStyle, grid::GridLayoutOutput,
     inline::InlineFormattingContext, replaced::ReplacedContext, style::LayoutOverflowMode,
 };
 
@@ -166,6 +166,8 @@ pub enum LayoutAnonymousReason {
     MissingTableRow,
     MissingTableCell,
     FormControlContent,
+    ListboxContent,
+    OptgroupLabel,
 }
 
 impl LayoutAnonymousReason {
@@ -180,6 +182,8 @@ impl LayoutAnonymousReason {
             Self::MissingTableRow => "missing-table-row",
             Self::MissingTableCell => "missing-table-cell",
             Self::FormControlContent => "form-control-content",
+            Self::ListboxContent => "listbox-content",
+            Self::OptgroupLabel => "optgroup-label",
         }
     }
 }
@@ -318,22 +322,9 @@ pub(crate) enum ViewportDefiningBox {
 pub(crate) struct ViewportScrollPolicy {
     pub(crate) defining_box: ViewportDefiningBox,
     pub(crate) effective_overflow: [LayoutOverflowMode; 2],
-    scrollbar_style: ViewportScrollbarStyle,
+    scrollbar_width: LayoutScrollbarWidth,
+    scrollbar_colors: Option<LayoutScrollbarColors>,
     embedder_allows_user_scroll: bool,
-    embedder_allows_scrollbar_controls: bool,
-    revealed_scrollbar_x: bool,
-    revealed_scrollbar_y: bool,
-}
-
-/// Authored scrollbar geometry remains available even when the embedder
-/// suppresses the viewport controls. Stable gutters use this hypothetical
-/// thickness independently of the actual control state.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ViewportScrollbarStyle {
-    width: LayoutScrollbarWidth,
-    gutter: LayoutScrollbarGutter,
-    colors: Option<LayoutScrollbarColors>,
-    horizontal_writing_mode: bool,
 }
 
 impl Default for ViewportScrollPolicy {
@@ -342,9 +333,7 @@ impl Default for ViewportScrollPolicy {
             ViewportDefiningBox::Root,
             [LayoutOverflowMode::Auto; 2],
             LayoutScrollbarWidth::Auto,
-            LayoutScrollbarGutter::Auto,
             None,
-            true,
             false,
         )
     }
@@ -359,24 +348,15 @@ impl ViewportScrollPolicy {
         defining_box: ViewportDefiningBox,
         effective_overflow: [LayoutOverflowMode; 2],
         scrollbar_width: LayoutScrollbarWidth,
-        scrollbar_gutter: LayoutScrollbarGutter,
         scrollbar_colors: Option<LayoutScrollbarColors>,
-        horizontal_writing_mode: bool,
         user_scrolling_disabled: bool,
     ) -> Self {
         Self {
             defining_box,
             effective_overflow,
-            scrollbar_style: ViewportScrollbarStyle {
-                width: scrollbar_width,
-                gutter: scrollbar_gutter,
-                colors: scrollbar_colors,
-                horizontal_writing_mode,
-            },
+            scrollbar_width,
+            scrollbar_colors,
             embedder_allows_user_scroll: !user_scrolling_disabled,
-            embedder_allows_scrollbar_controls: !user_scrolling_disabled,
-            revealed_scrollbar_x: false,
-            revealed_scrollbar_y: false,
         }
     }
 
@@ -385,40 +365,6 @@ impl ViewportScrollPolicy {
             ViewportDefiningBox::Root => None,
             ViewportDefiningBox::Body(body) => Some(body),
         }
-    }
-
-    pub(crate) fn suppress_classic_scrollbars(&mut self) {
-        self.scrollbar_style.width = LayoutScrollbarWidth::None;
-    }
-
-    pub(crate) fn prepare_scrollbar_layout(&mut self, scrollbars_hidden: bool) {
-        let allowed = !scrollbars_hidden && self.allows_scrollbar_controls();
-        self.revealed_scrollbar_x =
-            allowed && self.effective_overflow[0] == LayoutOverflowMode::Scroll;
-        self.revealed_scrollbar_y =
-            allowed && self.effective_overflow[1] == LayoutOverflowMode::Scroll;
-    }
-
-    pub(crate) fn reveal_auto_scrollbar(
-        &mut self,
-        axis: LayoutScrollbarAxis,
-        overflowing: bool,
-    ) -> bool {
-        if !overflowing
-            || !self.allows_scrollbar_controls()
-            || self.overflow_mode(axis) != LayoutOverflowMode::Auto
-        {
-            return false;
-        }
-        let revealed = match axis {
-            LayoutScrollbarAxis::Horizontal => &mut self.revealed_scrollbar_x,
-            LayoutScrollbarAxis::Vertical => &mut self.revealed_scrollbar_y,
-        };
-        if *revealed {
-            return false;
-        }
-        *revealed = true;
-        true
     }
 
     pub(crate) const fn overflow_mode(self, axis: LayoutScrollbarAxis) -> LayoutOverflowMode {
@@ -445,113 +391,20 @@ impl ViewportScrollPolicy {
     }
 
     pub(crate) fn has_scrollbar(self, axis: LayoutScrollbarAxis, overflowing: bool) -> bool {
-        if !self.allows_scrollbar_controls() {
-            return false;
-        }
-        match self.overflow_mode(axis) {
-            LayoutOverflowMode::Scroll => true,
-            LayoutOverflowMode::Auto => overflowing || self.auto_scrollbar_revealed(axis),
-            LayoutOverflowMode::Visible | LayoutOverflowMode::Clip | LayoutOverflowMode::Hidden => {
-                false
-            }
-        }
-    }
-
-    pub(crate) fn auto_scrollbar_revealed(self, axis: LayoutScrollbarAxis) -> bool {
-        self.overflow_mode(axis) == LayoutOverflowMode::Auto
-            && match axis {
-                LayoutScrollbarAxis::Horizontal => self.revealed_scrollbar_x,
-                LayoutScrollbarAxis::Vertical => self.revealed_scrollbar_y,
-            }
+        self.scrollbar_control_thickness() > 0.0
+            && self.overflow_mode(axis).shows_scrollbar(overflowing)
     }
 
     pub(crate) const fn scrollbar_control_thickness(self) -> f32 {
-        if self.allows_scrollbar_controls() {
-            self.scrollbar_style.width.thickness()
+        if self.embedder_allows_user_scroll {
+            self.scrollbar_width.thickness()
         } else {
             0.0
         }
     }
 
     pub(crate) const fn scrollbar_colors(self) -> Option<LayoutScrollbarColors> {
-        self.scrollbar_style.colors
-    }
-
-    const fn allows_scrollbar_controls(self) -> bool {
-        self.embedder_allows_scrollbar_controls
-            && !matches!(self.scrollbar_style.width, LayoutScrollbarWidth::None)
-    }
-
-    pub(crate) fn scrollbar_gutter_thickness(self, axis: LayoutScrollbarAxis) -> f32 {
-        let insets = self.scrollbar_layout_insets();
-        match axis {
-            LayoutScrollbarAxis::Horizontal => insets.top + insets.bottom,
-            LayoutScrollbarAxis::Vertical => insets.left + insets.right,
-        }
-    }
-
-    pub(crate) fn scrollbar_leading_gutter_thickness(self, axis: LayoutScrollbarAxis) -> f32 {
-        let insets = self.scrollbar_layout_insets();
-        match axis {
-            LayoutScrollbarAxis::Horizontal => insets.top,
-            LayoutScrollbarAxis::Vertical => insets.left,
-        }
-    }
-
-    pub(crate) fn scrollbar_layout_insets(self) -> taffy::Rect<f32> {
-        let actual = self.actual_scrollbar_insets();
-        let reserved = self.stable_gutter_insets();
-        taffy::Rect {
-            left: actual.left.max(reserved.left),
-            right: actual.right.max(reserved.right),
-            top: actual.top.max(reserved.top),
-            bottom: actual.bottom.max(reserved.bottom),
-        }
-    }
-
-    fn actual_scrollbar_insets(self) -> taffy::Rect<f32> {
-        let thickness = self.scrollbar_control_thickness();
-        taffy::Rect {
-            left: 0.0,
-            // Chromium keeps the viewport's vertical control on the physical
-            // right, including RTL and vertical writing modes.
-            right: if self.revealed_scrollbar_y {
-                thickness
-            } else {
-                0.0
-            },
-            top: 0.0,
-            bottom: if self.revealed_scrollbar_x {
-                thickness
-            } else {
-                0.0
-            },
-        }
-    }
-
-    fn stable_gutter_insets(self) -> taffy::Rect<f32> {
-        let mut insets = taffy::Rect::ZERO;
-        if self.scrollbar_style.gutter == LayoutScrollbarGutter::Auto {
-            return insets;
-        }
-        let thickness = self.scrollbar_style.width.thickness();
-        let both_edges = self.scrollbar_style.gutter == LayoutScrollbarGutter::StableBothEdges;
-        if self.scrollbar_style.horizontal_writing_mode
-            && self.effective_overflow[1].creates_scroll_container()
-        {
-            insets.right = thickness;
-            if both_edges {
-                insets.left = thickness;
-            }
-        } else if !self.scrollbar_style.horizontal_writing_mode
-            && self.effective_overflow[0].creates_scroll_container()
-        {
-            insets.bottom = thickness;
-            if both_edges {
-                insets.top = thickness;
-            }
-        }
-        insets
+        self.scrollbar_colors
     }
 }
 
@@ -593,6 +446,30 @@ impl<N> LayoutBox<N> {
 
     pub fn kind(&self) -> LayoutBoxKind {
         self.kind
+    }
+
+    pub(crate) fn prepare_element_overflow(&mut self) {
+        let overflow = self.style.overflow_modes();
+        let used_overflow = if self.element_semantics.as_ref().is_some_and(|element| {
+            element.category == LayoutElementCategory::FormControl(LayoutFormControlKind::Select)
+                && !element.is_select_listbox()
+        }) {
+            // A collapsed select clips its label and presents options in a popup.
+            [LayoutOverflowMode::Clip; 2]
+        } else if crate::table::is_table_structural(self.kind)
+            || (self.kind.is_table_wrapper()
+                && overflow != [LayoutOverflowMode::Hidden; 2]
+                && overflow
+                    .into_iter()
+                    .any(LayoutOverflowMode::creates_scroll_container))
+        {
+            // Table tracks ignore overflow. Wrappers convert auto and scroll
+            // to visible, including a mixed hidden/visible pair as in Blink.
+            [LayoutOverflowMode::Visible; 2]
+        } else {
+            overflow
+        };
+        self.style.prepare_element_overflow(used_overflow);
     }
 
     pub fn source(&self) -> Option<N>
@@ -668,6 +545,12 @@ impl<N> LayoutBox<N> {
             .is_some_and(LayoutElementSemantics::is_replaced)
     }
 
+    pub(crate) fn is_select_listbox(&self) -> bool {
+        self.element_semantics
+            .as_ref()
+            .is_some_and(LayoutElementSemantics::is_select_listbox)
+    }
+
     /// Resolve the used ratio at the layout-node boundary, after both authored
     /// style and natural replaced-element sizing are available.
     pub(crate) fn resolved_aspect_ratio(&self) -> Option<taffy::ResolvedAspectRatio> {
@@ -696,9 +579,9 @@ where
     pub(crate) collapsed_table_borders: HashMap<LayoutBoxId, crate::table::CollapsedTableBorders>,
     /// Row and column structure shares the lifetime of the numeric topology.
     pub(crate) table_structures: HashMap<LayoutBoxId, std::sync::Arc<crate::table::TableStructure>>,
-    /// Used Grid tracks for actual owners. Their canonical result is frozen
-    /// for CSSOM before this pass-local map is released.
-    pub(crate) resolved_grid_tracks: HashMap<LayoutBoxId, LayoutResolvedGridTracks>,
+    /// Resolved tracks for CSSOM and physical track bounds for overflow.
+    /// Outputs outside a relayout boundary survive a scoped publication.
+    pub(crate) grid_layout_outputs: HashMap<LayoutBoxId, GridLayoutOutput>,
     /// Native track positions and names read by Taffy's out-of-flow pass.
     pub(crate) native_grid_details: HashMap<LayoutBoxId, DetailedLayoutInfo<Atom>>,
     pub(crate) source_mapping: HashMap<N, LayoutBoxId>,
@@ -712,8 +595,8 @@ where
     pub(crate) viewport_scroll_policy: ViewportScrollPolicy,
     pub(crate) viewport_layout: ViewportLayoutState,
     pub(crate) numeric_tree: Option<crate::taffy_tree::NumericTree>,
-    pub(crate) positioned_layouts:
-        Option<Box<crate::taffy_tree::positioned_scope::PositionedLayouts>>,
+    pub(crate) relayout_boundaries:
+        Option<Box<crate::taffy_tree::relayout_scope::BoundarySnapshots<N>>>,
     pub(crate) fixed_viewport_layout: Option<Box<ViewportLayoutState>>,
     pub(crate) css_image_references: Vec<LayoutCssImageReference<N>>,
     pub(crate) inline_numeric_reuse: Option<Box<crate::inline::InlineNumericReuse>>,
@@ -752,7 +635,7 @@ where
             box_caches: Vec::new(),
             collapsed_table_borders: HashMap::new(),
             table_structures: HashMap::new(),
-            resolved_grid_tracks: HashMap::new(),
+            grid_layout_outputs: HashMap::new(),
             native_grid_details: HashMap::new(),
             source_mapping: HashMap::new(),
             display_contents_mapping: HashMap::new(),
@@ -763,7 +646,7 @@ where
             viewport_scroll_policy: ViewportScrollPolicy::default(),
             viewport_layout: ViewportLayoutState::default(),
             numeric_tree: None,
-            positioned_layouts: None,
+            relayout_boundaries: None,
             fixed_viewport_layout: None,
             css_image_references: Vec::new(),
             inline_numeric_reuse: None,
@@ -781,6 +664,9 @@ where
     }
 
     pub(crate) fn clear_layout_caches(&mut self, id: LayoutBoxId) {
+        if let Some(boundaries) = &mut self.relayout_boundaries {
+            boundaries.remove(id);
+        }
         if let Some(tree) = &mut self.numeric_tree
             && tree.overflow.is_some()
         {
@@ -797,6 +683,9 @@ where
     }
 
     pub(crate) fn clear_all_layout_caches(&mut self) {
+        if let Some(boundaries) = &mut self.relayout_boundaries {
+            boundaries.clear();
+        }
         self.retained_cache_reads = None;
         for cache in &mut self.box_caches {
             cache.clear();
@@ -841,7 +730,7 @@ where
     pub(crate) fn release_numeric_cache_storage(&mut self) {
         self.inline_numeric_reuse = None;
         self.numeric_tree = None;
-        self.positioned_layouts = None;
+        self.relayout_boundaries = None;
         self.retained_inline_fonts = None;
         self.box_caches = Vec::new();
         for layout_box in self.boxes.values_mut() {
@@ -862,11 +751,11 @@ where
                     .is_some_and(|context| context.laid_out.is_some())
             });
         }
-        // A closed positioned subtree can reuse accepted geometry outside
+        // A closed subtree can reuse accepted geometry outside
         // its scope, including paragraphs with inline objects. Keep those
         // results for layout even when nobody has requested paint.
         let preserve_accepted_geometry = self
-            .positioned_layouts
+            .relayout_boundaries
             .as_ref()
             .is_some_and(|layouts| !layouts.is_empty());
         for (id, layout_box) in self.boxes.keyed_mut() {
@@ -980,6 +869,36 @@ where
 
     pub(crate) fn is_viewport_defining_body(&self, id: LayoutBoxId) -> bool {
         self.viewport_scroll_policy.defining_body() == Some(id)
+    }
+
+    pub(crate) fn establishes_scroll_container(&self, id: LayoutBoxId) -> bool {
+        if id == self.root {
+            return self.viewport_scroll_policy.establishes_scroll_container();
+        }
+        let layout_box = &self.boxes[id];
+        // Non-atomic inlines, replaced content, and table structure have no
+        // independent scrollport. Image inputs retain their form-control box role.
+        !self.is_viewport_defining_body(id)
+            && layout_box.is_css_box()
+            && layout_box.kind != LayoutBoxKind::Replaced
+            && !crate::table::is_table_structural(layout_box.kind)
+            && !layout_box
+                .element_semantics()
+                .is_some_and(LayoutElementSemantics::is_image_input)
+            && layout_box
+                .style
+                .overflow_modes()
+                .into_iter()
+                .any(LayoutOverflowMode::creates_scroll_container)
+    }
+
+    pub(crate) fn inline_content_origin(&self, id: LayoutBoxId) -> LayoutPoint {
+        let layout_box = &self.boxes[id];
+        let layout = layout_box.final_layout;
+        LayoutPoint::new(
+            layout.border.left + layout.padding.left,
+            layout.border.top + layout.padding.top,
+        )
     }
 
     pub(crate) fn output_id(&self, id: LayoutBoxId) -> crate::LayoutOutputBoxId {
@@ -1172,7 +1091,7 @@ where
         self.numeric_tree = None;
         self.boxes.retain(|id| live.contains_key(id));
         assert_eq!(self.boxes.len(), live.len());
-        if let Some(layouts) = self.positioned_layouts.as_mut() {
+        if let Some(layouts) = self.relayout_boundaries.as_mut() {
             layouts.retain(|id| live.contains_key(id));
         }
         for layout_box in self.boxes.values_mut() {
@@ -1330,6 +1249,8 @@ where
                     source_label: layout_box.source_label.clone(),
                 });
             }
+            self.validate_box_provenance(id, layout_box)?;
+            self.validate_table_parentage(id, layout_box)?;
             for child in layout_box.children.iter().rev().copied() {
                 let Some(child_box) = self.box_by_id(child) else {
                     return Err(LayoutError::InvalidBoxHandle { id: child });
@@ -1338,6 +1259,14 @@ where
                     return Err(LayoutError::InvalidBoxHandle { id: child });
                 }
                 stack.push((child, depth + 1));
+            }
+        }
+        // A retained numeric tree can own probes without construction parents.
+        if let Some(tree) = &self.numeric_tree {
+            for id in tree.positioned_static_placeholders() {
+                self.box_by_id(id)
+                    .ok_or(LayoutError::InvalidBoxHandle { id })?;
+                reachable[self.boxes.index_of(id)] = true;
             }
         }
         if let Some(index) = reachable.iter().position(|reachable| !reachable) {
@@ -1357,10 +1286,6 @@ where
                     "viewport-defining body identity must name a principal HTML body box",
                 ));
             }
-        }
-        for (id, layout_box) in self.boxes.keyed() {
-            self.validate_box_provenance(id, layout_box)?;
-            self.validate_table_parentage(id, layout_box)?;
         }
         Ok(())
     }

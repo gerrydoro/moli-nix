@@ -89,6 +89,7 @@ impl NetworkResponseObservation {
 /// Transport observations for one request/response exchange.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkExchangeObservation {
+    redirect_hop: usize,
     request: NetworkRequestObservation,
     response: Option<NetworkResponseObservation>,
 }
@@ -98,14 +99,18 @@ impl NetworkExchangeObservation {
         request: NetworkRequestObservation,
         response: Option<NetworkResponseObservation>,
     ) -> Self {
-        Self { request, response }
+        Self {
+            redirect_hop: 0,
+            request,
+            response,
+        }
     }
 
-    fn request_only(request: NetworkRequestObservation) -> Self {
-        Self {
-            request,
-            response: None,
-        }
+    /// Associate the exchange with its logical request, including redirects
+    /// that were followed without sending a request over the network.
+    pub fn with_redirect_hop(mut self, redirect_hop: usize) -> Self {
+        self.redirect_hop = redirect_hop;
+        self
     }
 
     pub fn request(&self) -> &NetworkRequestObservation {
@@ -121,8 +126,14 @@ impl NetworkExchangeObservation {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NetworkObservationJournal {
     exchanges: Vec<NetworkExchangeObservation>,
-    truncated: bool,
+    last_discarded_exchange: Option<DiscardedNetworkExchange>,
     terminal_response_is_failed_proxy_connect: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DiscardedNetworkExchange {
+    redirect_hop: usize,
+    response_observed: bool,
 }
 
 impl NetworkObservationJournal {
@@ -130,7 +141,7 @@ impl NetworkObservationJournal {
         let mut journal = Self::default();
         journal.append(Self {
             exchanges,
-            truncated: false,
+            last_discarded_exchange: None,
             terminal_response_is_failed_proxy_connect: false,
         });
         journal
@@ -138,14 +149,54 @@ impl NetworkObservationJournal {
 
     pub fn from_request_observation(observation: NetworkRequestObservation) -> Self {
         Self {
-            exchanges: vec![NetworkExchangeObservation::request_only(observation)],
-            truncated: false,
+            exchanges: vec![NetworkExchangeObservation::new(observation, None)],
+            last_discarded_exchange: None,
             terminal_response_is_failed_proxy_connect: false,
         }
     }
 
     pub fn exchanges(&self) -> &[NetworkExchangeObservation] {
         &self.exchanges
+    }
+
+    pub fn exchanges_for_redirect_hop(
+        &self,
+        redirect_hop: usize,
+    ) -> impl DoubleEndedIterator<Item = &NetworkExchangeObservation> + '_ {
+        self.exchanges
+            .iter()
+            .filter(move |exchange| exchange.redirect_hop == redirect_hop)
+    }
+
+    pub fn response_observation_for_redirect_hop(
+        &self,
+        redirect_hop: usize,
+    ) -> Option<&NetworkResponseObservation> {
+        // A retained response can precede a discarded retry on the same hop.
+        if self.last_discarded_exchange.is_some() {
+            return None;
+        }
+        self.retained_response_for_redirect_hop(redirect_hop)
+    }
+
+    /// Report response availability even when the journal ran out of space.
+    pub fn has_response_observation_for_redirect_hop(&self, redirect_hop: usize) -> bool {
+        if let Some(exchange) = self.last_discarded_exchange
+            && exchange.redirect_hop == redirect_hop
+        {
+            return exchange.response_observed;
+        }
+        self.retained_response_for_redirect_hop(redirect_hop)
+            .is_some()
+    }
+
+    fn retained_response_for_redirect_hop(
+        &self,
+        redirect_hop: usize,
+    ) -> Option<&NetworkResponseObservation> {
+        self.exchanges_for_redirect_hop(redirect_hop)
+            .next_back()
+            .and_then(NetworkExchangeObservation::response)
     }
 
     pub fn final_request_observation(&self) -> Option<&NetworkRequestObservation> {
@@ -165,7 +216,7 @@ impl NetworkObservationJournal {
     }
 
     pub fn truncated(&self) -> bool {
-        self.truncated
+        self.last_discarded_exchange.is_some()
             || self.exchanges.iter().any(|exchange| {
                 exchange.request.truncated
                     || exchange
@@ -182,10 +233,18 @@ impl NetworkObservationJournal {
     pub fn append(&mut self, mut other: Self) {
         let remaining = MAX_OBSERVED_EXCHANGES.saturating_sub(self.exchanges.len());
         if other.exchanges.len() > remaining {
+            if other.last_discarded_exchange.is_none() {
+                let last = other.exchanges.last().expect("discarded exchange");
+                other.last_discarded_exchange = Some(DiscardedNetworkExchange {
+                    redirect_hop: last.redirect_hop,
+                    response_observed: last.response().is_some(),
+                });
+            }
             other.exchanges.truncate(remaining);
-            self.truncated = true;
         }
-        self.truncated |= other.truncated;
+        self.last_discarded_exchange = other
+            .last_discarded_exchange
+            .or(self.last_discarded_exchange);
         self.terminal_response_is_failed_proxy_connect =
             other.terminal_response_is_failed_proxy_connect;
         self.exchanges.extend(other.exchanges);
@@ -237,6 +296,7 @@ impl NetworkObservationRecorder {
     ) {
         let mut state = self.state.lock();
         state.current_request_cookie_report = cookie_report;
+        state.current_redirect_hop = request.redirect_chain().len();
         state.request_observer = request.network_request_observer().cloned();
         state.redirect_chain = if state.request_observer.is_some() {
             request.redirect_chain().to_vec()
@@ -248,15 +308,18 @@ impl NetworkObservationRecorder {
     pub(crate) fn record_request_header_block(&self, data: &[u8]) {
         let mut state = self.state.lock();
         state.pending_response = None;
+        let hop = state.current_redirect_hop;
         if state.journal.exchanges.len() == MAX_OBSERVED_EXCHANGES {
-            state.journal.truncated = true;
+            state.journal.last_discarded_exchange = Some(DiscardedNetworkExchange {
+                redirect_hop: hop,
+                response_observed: false,
+            });
             return;
         }
         let request = NetworkRequestObservation::from_header_block(
             data,
             state.current_request_cookie_report.clone(),
         );
-        let hop = state.redirect_chain.len();
         let notification = if state.last_reported_hop == Some(hop) {
             None
         } else {
@@ -272,7 +335,7 @@ impl NetworkObservationRecorder {
         state
             .journal
             .exchanges
-            .push(NetworkExchangeObservation::request_only(request));
+            .push(NetworkExchangeObservation::new(request, None).with_redirect_hop(hop));
         drop(state);
         if let Some((observer, redirects, info)) = notification {
             (observer.0)(redirects, info);
@@ -281,9 +344,6 @@ impl NetworkObservationRecorder {
 
     pub(crate) fn record_response_header_line(&self, data: &[u8]) {
         let mut state = self.state.lock();
-        if state.journal.truncated {
-            return;
-        }
         let line = decode_http_header_bytes(data);
         let line = line.trim_end_matches(['\r', '\n']);
 
@@ -304,6 +364,10 @@ impl NetworkObservationRecorder {
             if (100..200).contains(&response.status) && response.status != 101 {
                 return;
             }
+            if let Some(exchange) = &mut state.journal.last_discarded_exchange {
+                exchange.response_observed = true;
+                return;
+            }
             if let Some(exchange) = state
                 .journal
                 .exchanges
@@ -316,6 +380,9 @@ impl NetworkObservationRecorder {
             return;
         }
 
+        if state.journal.last_discarded_exchange.is_some() {
+            return;
+        }
         let Some(response) = state.pending_response.as_mut() else {
             return;
         };
@@ -345,6 +412,7 @@ impl NetworkObservationRecorder {
 struct NetworkObservationRecorderState {
     journal: NetworkObservationJournal,
     current_request_cookie_report: Option<StoredCookieQueryReport>,
+    current_redirect_hop: usize,
     redirect_chain: Vec<RedirectInfo>,
     last_reported_hop: Option<usize>,
     request_observer: Option<NetworkRequestObserver>,
@@ -840,6 +908,9 @@ mod tests {
         assert_eq!(journal.exchanges().len(), MAX_OBSERVED_EXCHANGES);
         assert!(journal.truncated());
         assert!(journal.exchanges().last().unwrap().response().is_none());
+        assert!(journal.has_response_observation_for_redirect_hop(0));
+        assert!(journal.response_observation_for_redirect_hop(0).is_none());
+        assert!(!journal.has_response_observation_for_redirect_hop(1));
     }
 
     #[test]

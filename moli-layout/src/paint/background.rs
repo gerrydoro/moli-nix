@@ -8,10 +8,11 @@
 use std::{fmt::Debug, hash::Hash};
 
 use style::{
+    color::AbsoluteColor,
     properties::style_structs::{Background, SVG},
     values::{
         computed::{
-            BackgroundRepeat, Image as ComputedImage, Length, LengthPercentage,
+            BackgroundRepeat, Gradient, Image as ComputedImage, Length, LengthPercentage,
             background::BackgroundSize,
         },
         generics::{image::GenericImage, length::GenericLengthPercentageOrAuto},
@@ -142,6 +143,7 @@ pub(super) fn project_background_color<N>(
 pub(super) fn project_background_layers<N>(
     layout_box: &LayoutBox<N>,
     areas: BoxAreas,
+    canvas_positioning_rect: Option<LayoutRect>,
     paint_space: PaintSpace,
     css_images: &crate::source::CssImageLookup<'_>,
     snapshot: &mut PaintSnapshot,
@@ -149,7 +151,6 @@ pub(super) fn project_background_layers<N>(
 ) where
     N: Copy + Debug + Eq + Hash,
 {
-    let tile_transform = paint_space.local_transform();
     let clip_transform = paint_space.property_transform();
     let grid = snapshot.pixel_grid();
     let Some(computed) = layout_box.style.stylo_computed_values() else {
@@ -164,6 +165,7 @@ pub(super) fn project_background_layers<N>(
 
     for layer_index in (0..layer_count).rev() {
         let layer = ImageLayerStyles::from_background(background, layer_index);
+        let positioning = canvas_positioning_rect.unwrap_or_else(|| areas.rect(layer.origin));
         match layer.image {
             GenericImage::None => continue,
             GenericImage::Gradient(gradient) => {
@@ -180,25 +182,16 @@ pub(super) fn project_background_layers<N>(
                     continue;
                 };
                 let Some(tiles) = gradient_tiles(
-                    areas.rect(layer.origin),
+                    gradient,
+                    &current_color,
+                    positioning,
                     clip_shape.bounds(),
                     &layer,
                     paint_space,
                     grid,
                 ) else {
-                    push_diagnostic_once(
-                        snapshot,
-                        "background-repeat-budget-exceeded",
-                        format!(
-                            "{} exceeds the per-layer 500 tile software-paint budget",
-                            layout_box.source_label
-                        ),
-                    );
                     continue;
                 };
-                if tiles.is_empty() {
-                    continue;
-                }
                 let text_clip_shape = if clips_to_text {
                     begin_background_text_clip_layer(&clip_shape, clip_transform, snapshot);
                     Some(clip_shape)
@@ -209,16 +202,7 @@ pub(super) fn project_background_layers<N>(
                     });
                     None
                 };
-                for tile in tiles {
-                    if let Some(brush) = project_gradient(gradient, tile, &current_color) {
-                        snapshot.push_fragment(PaintFragment::Fill {
-                            fill_rule: crate::PaintFillRule::NonZero,
-                            shape: PaintShape::Rect(tile),
-                            brush,
-                            transform: tile_transform,
-                        });
-                    }
-                }
+                snapshot.push_fragment(PaintFragment::Tiles(Box::new(tiles)));
                 if let Some(shape) = text_clip_shape {
                     finish_background_text_clip_layer(
                         shape,
@@ -238,7 +222,7 @@ pub(super) fn project_background_layers<N>(
                     layout_box,
                     &layer,
                     resource.ready(),
-                    areas.rect(layer.origin),
+                    positioning,
                     clip,
                     paint_space,
                     snapshot,
@@ -307,41 +291,37 @@ fn finish_background_text_clip_layer(
 }
 
 pub(super) fn gradient_tiles(
+    gradient: &Gradient,
+    current_color: &AbsoluteColor,
     origin: LayoutRect,
     clip: LayoutRect,
     layer: &ImageLayerStyles<'_>,
     paint_space: PaintSpace,
     pixel_grid: PaintPixelGrid,
-) -> Option<Vec<LayoutRect>> {
+) -> Option<PaintTiles> {
+    if clip.width <= 0.0 || clip.height <= 0.0 {
+        return None;
+    }
     // Gradients have no intrinsic size. Resolve the positioning area on the
     // clip's pixel grid and keep brush coordinates relative to the box.
-    let Some(origin) = paint_space.pixel_snapped_rect(origin, pixel_grid) else {
-        return Some(Vec::new());
-    };
-    let Some(grid) = background_tile_grid(
+    let origin = paint_space.pixel_snapped_rect(origin, pixel_grid)?;
+    let grid = background_tile_grid(
         paint_space.local_rect(origin),
         paint_space.local_rect(clip),
         layer,
         BackgroundSizeComputeMode::Auto,
-    ) else {
-        return Some(Vec::new());
-    };
-    let count = grid.x.count.saturating_mul(grid.y.count);
-    if count > 500 {
-        return None;
-    }
-    let mut tiles = Vec::with_capacity(count as usize);
-    for row in 0..grid.y.count {
-        for column in 0..grid.x.count {
-            tiles.push(LayoutRect::new(
-                (grid.x.start + f64::from(column) * grid.x.step) as f32,
-                (grid.y.start + f64::from(row) * grid.y.step) as f32,
-                grid.x.size as f32,
-                grid.y.size as f32,
-            ));
-        }
-    }
-    Some(tiles)
+    )?;
+    let source_rect = LayoutRect::new(0.0, 0.0, grid.x.size as f32, grid.y.size as f32);
+    let brush = project_gradient(gradient, source_rect, current_color)?;
+    let mut grid = paint_space.pre_transform_tile_grid(grid);
+    grid.coverage = clip;
+    grid.snap_tiles = false;
+    Some(PaintTiles {
+        source: PaintTileSource::Brush(brush),
+        source_rect,
+        grid,
+        transform: paint_space.property_transform(),
+    })
 }
 
 fn background_tile_grid(

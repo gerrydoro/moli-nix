@@ -349,29 +349,24 @@ pub(crate) use self::css_stylesheet_runtime::{
 };
 pub(crate) use self::dom_rect::build_dom_rect_object;
 pub(crate) use self::dom_rect_list::build_dom_rect_list_object;
-pub(crate) use self::encoded_video_chunk::{
-    EncodedVideoChunkClonePayload, EncodedVideoChunkType,
-    encoded_video_chunk_clone_payload_from_object,
-};
-pub(crate) fn build_encoded_audio_chunk_from_clone_payload<'s>(
+
+pub(crate) fn build_encoded_chunk_from_clone_payload<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
     payload: moli_webapi::encoded_chunk::ChunkClonePayload,
 ) -> Option<v8::Local<'s, v8::Object>> {
-    if !exposed_interfaces::is_realm_interface_exposed(scope, "EncodedAudioChunk") {
+    if !exposed_interfaces::is_realm_interface_exposed(scope, name) {
         return None;
     }
-    moli_webapi::encoded_chunk::audio::build_from_clone_payload(scope, payload)
-}
-
-// Exposure belongs to the renderer; the shared binding only allocates native values.
-pub(crate) fn build_encoded_video_chunk_from_clone_payload<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    payload: EncodedVideoChunkClonePayload,
-) -> Option<v8::Local<'s, v8::Object>> {
-    if !exposed_interfaces::is_realm_interface_exposed(scope, "EncodedVideoChunk") {
-        return None;
+    match name {
+        "EncodedAudioChunk" => {
+            moli_webapi::encoded_chunk::audio::build_from_clone_payload(scope, payload)
+        }
+        "EncodedVideoChunk" => {
+            moli_webapi::encoded_chunk::video::build_from_clone_payload(scope, payload)
+        }
+        _ => None,
     }
-    encoded_video_chunk::build_encoded_video_chunk_from_clone_payload(scope, payload)
 }
 
 pub(crate) use self::events::{
@@ -481,8 +476,8 @@ use self::message_ports::schedule_scope_callback;
 pub(crate) use self::message_ports::{
     MessagePortDeliveryRunResult, MessagePortRealmBinding, TransferredMessagePort,
     detach_message_port_owner_for_transfer, detach_transferred_message_port,
-    discard_message_port_channel, dispatch_message_port_events_for_port_collecting_errors,
-    dispatch_one_authorized_message_port_event, ensure_message_port_wrapper_for_id,
+    discard_message_port_channel, dispatch_one_authorized_message_port_event,
+    dispatch_one_message_port_event_for_port, ensure_message_port_wrapper_for_id,
     ensure_message_port_wrapper_for_id_in_realm, message_port_id_from_object,
     message_port_keeps_event_loop_alive, message_port_transfer_from_object,
     new_disconnected_message_port_object,

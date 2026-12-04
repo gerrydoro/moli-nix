@@ -63,11 +63,12 @@ pub(super) struct BoxAdjustments {
 
 impl BoxAdjustments {
     const CLEAR_INSETS: u8 = 1 << 0;
-    const NO_SCROLLBAR_WIDTH: u8 = 1 << 1;
     const TABLE: u8 = 1 << 2;
     const REPLACED: u8 = 1 << 3;
     const COMPRESSIBLE_REPLACED: u8 = 1 << 4;
     const ASPECT_RATIO: u8 = 1 << 5;
+    const ZERO_TOP_MARGIN: u8 = 1 << 6;
+    const ZERO_BOTTOM_MARGIN: u8 = 1 << 7;
 
     fn initial(display: Display, is_table: bool) -> Self {
         let mut adjustments = Self::explicit(INITIAL_STYLE);
@@ -288,12 +289,27 @@ impl NumericStyle {
             .get_or_init(|| ComparisonLengths::for_style(&self.view()))
     }
 
-    pub(super) fn adjustments_mut(&mut self) -> &mut BoxAdjustments {
+    fn box_style_mut(&mut self) -> &mut BoxStyle {
         let source = match &mut self.0 {
             StyleStorage::Plain(source) => source,
             StyleStorage::Overridden(style) => &mut Rc::make_mut(style).source,
         };
-        &mut source.box_style_mut().adjustments
+        source.box_style_mut()
+    }
+
+    pub(super) fn adjustments_mut(&mut self) -> &mut BoxAdjustments {
+        &mut self.box_style_mut().adjustments
+    }
+
+    pub(crate) fn trim_vertical_margin(&mut self, top: bool) {
+        let flag = if top {
+            BoxAdjustments::ZERO_TOP_MARGIN
+        } else {
+            BoxAdjustments::ZERO_BOTTOM_MARGIN
+        };
+        let style = self.box_style_mut();
+        style.adjustments.set(flag, true);
+        style.comparison_lengths.take();
     }
 
     fn overrides_mut(&mut self) -> &mut BoxOverrides {
@@ -385,16 +401,8 @@ impl NumericStyle {
     }
 
     pub(super) fn set_numeric_overflow(&mut self, overflow: Point<Overflow>) {
-        let source = self.source();
-        let current = source.box_style().adjustments;
-        let has_scrollbar_width = !current.has(BoxAdjustments::NO_SCROLLBAR_WIDTH)
-            && matches!(source, StyleSource::Explicit(style, _) if style.scrollbar_width.to_bits() != 0);
-        if current.overflow != overflow || has_scrollbar_width {
-            let adjustments = self.adjustments_mut();
-            adjustments.overflow = overflow;
-            if has_scrollbar_width {
-                adjustments.set(BoxAdjustments::NO_SCROLLBAR_WIDTH, true);
-            }
+        if self.source().box_style().adjustments.overflow != overflow {
+            self.adjustments_mut().overflow = overflow;
         }
     }
 
@@ -521,7 +529,6 @@ impl<'a> LayoutStyleView<'a> {
             && left.direction() == right.direction()
             && left.box_sizing() == right.box_sizing()
             && left.overflow() == right.overflow()
-            && left.scrollbar_width() == right.scrollbar_width()
             && left.contain() == right.contain()
             && left.is_table() == right.is_table()
             && left.is_replaced() == right.is_replaced()
@@ -603,14 +610,6 @@ impl CoreStyle for LayoutStyleView<'_> {
         self.adjustments.overflow
     }
 
-    fn scrollbar_width(&self) -> f32 {
-        if self.adjustments.has(BoxAdjustments::NO_SCROLLBAR_WIDTH) {
-            0.0
-        } else {
-            fallback!(self, scrollbar_width)
-        }
-    }
-
     fn contain(&self) -> Contain {
         self.css_or(CoreStyle::contain, |style| style.contain)
     }
@@ -673,10 +672,16 @@ impl CoreStyle for LayoutStyleView<'_> {
 
     fn margin(&self) -> Rect<LengthPercentageAuto> {
         if self.table_cell_tracks().is_some() {
-            Rect::ZERO.map(taffy::style_helpers::length)
-        } else {
-            self.css_or(CoreStyle::margin, |style| style.margin)
+            return Rect::ZERO.map(taffy::style_helpers::length);
         }
+        let mut margin = self.css_or(CoreStyle::margin, |style| style.margin);
+        if self.adjustments.has(BoxAdjustments::ZERO_TOP_MARGIN) {
+            margin.top = LengthPercentageAuto::length(0.0);
+        }
+        if self.adjustments.has(BoxAdjustments::ZERO_BOTTOM_MARGIN) {
+            margin.bottom = LengthPercentageAuto::length(0.0);
+        }
+        margin
     }
 
     fn padding(&self) -> Rect<LengthPercentage> {

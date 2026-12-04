@@ -450,6 +450,11 @@ impl PageScriptHost {
             .current_main_document_task_owner()
             .expect("main Document must have an owner before its resource loader is installed");
         let owner = crate::native_bridge::WindowDocumentOwner::Frame(owner);
+        loader.bind_resource_output(
+            self.resource_network_output.clone(),
+            self.native_interception_context(),
+            None,
+        );
         self.document_resource_loaders.register(owner, loader);
         let runtime = unsafe { &mut *self.document_runtime };
         runtime.bind_document_resource_loader(self.document_resource_loaders.clone(), owner);
@@ -646,6 +651,26 @@ impl PageScriptHost {
     ) -> DocumentResourceLoader {
         let owner = context.owner();
         let document_loader = DocumentResourceLoader::for_committed_document(context, source);
+        let frame_id = self
+            .child_browsing_contexts
+            .keys()
+            .copied()
+            .find_map(|handle| {
+                (self
+                    .current_child_document_task_owner(handle)
+                    .map(crate::native_bridge::WindowDocumentOwner::Frame)
+                    == Some(owner))
+                .then(|| {
+                    self.frame_owner_current_child_snapshot(handle)
+                        .map(|snapshot| snapshot.frame_id.0)
+                })
+                .flatten()
+            });
+        document_loader.bind_resource_output(
+            self.resource_network_output.clone(),
+            self.native_interception_context(),
+            frame_id,
+        );
         self.document_resource_loaders
             .register(owner, document_loader.clone());
         document_loader
@@ -707,13 +732,11 @@ impl PageScriptHost {
         // Parser source loads belong to the discarded parser, unlike Window
         // Fetch/XHR consumers that survive document.open(). Cancel them before
         // transferring the surviving loads to the replacement registry.
-        self.retire_child_classic_script_network_loads(retired.load_diagnostics().registry_id);
-        let replacement = DocumentResourceLoader::for_committed_document(context, source);
+        retired.cancel_document_loads();
+        let replacement = self.register_committed_document_resource_loader(context, source);
         let transferred_loads = retired.transfer_existing_loads_to(&replacement);
         self.retire_document_resource_loader(retired_owner)
             .expect("a committed Document transition must retire its exact resource authority");
-        self.document_resource_loaders
-            .register(current_owner, replacement.clone());
         tracing::debug!(
             ?retired_owner,
             ?current_owner,
@@ -2578,7 +2601,7 @@ impl PageScriptHost {
                     && effect.affects_native_layout(self.dom_host())
             })
         {
-            self.note_realtime_tracked_input_change();
+            self.request_realtime_rendering_opportunity();
         }
         if effects
             .iter()
@@ -2616,7 +2639,7 @@ impl PageScriptHost {
     pub(crate) fn note_element_inline_style_subtree_activity(&mut self, root: DomHandle) {
         if self.dom_host().is_connected(root) {
             self.dom_host().note_tracked_inline_style_target(root);
-            self.note_realtime_tracked_input_change();
+            self.request_realtime_rendering_opportunity();
         }
         self.clear_layout_rect_cache();
         let dom_host = self.dom_host() as *const _;
@@ -2625,8 +2648,10 @@ impl PageScriptHost {
     }
 
     pub(crate) fn note_style_subtree_context_change(&mut self, root: DomHandle) {
-        if self.dom_host().is_connected(root) {
-            self.note_realtime_layout_input_change();
+        if self.dom_host().is_connected(root)
+            && let Some(document) = self.dom_host().owner_document_handle(root)
+        {
+            self.note_realtime_document_layout_input_change(document);
         }
         self.clear_layout_rect_cache();
         let dom_host = self.dom_host() as *const _;
@@ -2717,7 +2742,7 @@ impl PageScriptHost {
     ) -> Option<&crate::css_style::CssomStyleAttribute> {
         self.dom_host()
             .dom()
-            .find_attribute(handle, "style")?
+            .find_attribute_ns(handle, None, "style")?
             .cssom_style()
     }
 
@@ -2736,7 +2761,7 @@ impl PageScriptHost {
         state: crate::css_style::CssInlineStyleDeclarationState,
         resolution_text: Option<String>,
     ) {
-        let Some(text) = self.dom_host().get_attribute(handle, "style") else {
+        let Some(text) = self.dom_host().get_attribute_ns(handle, None, "style") else {
             return;
         };
         let cssom_authored = self.element_inline_style_csp_state(handle)
@@ -2760,10 +2785,7 @@ impl PageScriptHost {
 
     pub(crate) fn can_defer_cssom_attribute(&self, handle: DomHandle) -> bool {
         let dom = self.dom_host();
-        dom.dom()
-            .find_attribute(handle, "style")
-            .is_none_or(|attribute| attribute.namespace().is_empty())
-            && !dom.devtools_mutation_records_enabled()
+        !dom.devtools_mutation_records_enabled()
             && !self.has_dom_debugger_dom_breakpoints()
             && (!dom.is_connected(handle)
                 || !self

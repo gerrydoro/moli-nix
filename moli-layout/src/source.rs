@@ -64,6 +64,42 @@ pub enum ChildBoxPolicy {
     ColumnsOnly,
 }
 
+/// The native listbox slot filters direct children of the select. Inside
+/// slotted elements, ordinary ancestors can wrap an option of that select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutListboxScope {
+    Select,
+    Descendant,
+    Optgroup,
+}
+
+impl LayoutListboxScope {
+    pub fn accepts(self, namespace: &LayoutNamespace, local_name: &str) -> bool {
+        if self == Self::Select {
+            return *namespace == LayoutNamespace::Html
+                && matches!(local_name, "option" | "optgroup" | "div" | "span");
+        }
+        if *namespace != LayoutNamespace::Html {
+            return true;
+        }
+        match local_name {
+            "select" | "datalist" | "hr" => false,
+            "optgroup" => self != Self::Optgroup,
+            _ => true,
+        }
+    }
+
+    pub fn descendants(self, category: LayoutElementCategory) -> Self {
+        if self == Self::Optgroup
+            || category == LayoutElementCategory::FormControl(LayoutFormControlKind::OptionGroup)
+        {
+            Self::Optgroup
+        } else {
+            Self::Descendant
+        }
+    }
+}
+
 impl LayoutElementCategory {
     /// DOM-specific `display: contents` suppression is applied by the adapter.
     pub const fn child_box_policy(self, replaced: bool, display: LayoutDisplay) -> ChildBoxPolicy {
@@ -310,8 +346,6 @@ pub struct LayoutListData {
 pub struct LayoutFormControlData {
     pub value: Arc<str>,
     pub placeholder: Arc<str>,
-    /// Display labels in option order, independently of selectedness.
-    pub option_labels: Vec<Arc<str>>,
     pub size: Option<u16>,
     pub columns: u16,
     pub rows: u16,
@@ -326,7 +360,6 @@ impl Default for LayoutFormControlData {
         Self {
             value: Arc::from(""),
             placeholder: Arc::from(""),
-            option_labels: Vec::new(),
             size: None,
             columns: 20,
             rows: 2,
@@ -339,7 +372,7 @@ impl Default for LayoutFormControlData {
 }
 
 impl LayoutFormControlData {
-    pub(crate) fn select_rows(&self) -> u16 {
+    pub fn select_rows(&self) -> u16 {
         self.size
             .unwrap_or(if self.multiple { 4 } else { 1 })
             .max(1)
@@ -408,6 +441,15 @@ impl LayoutElementSemantics {
 
     pub const fn is_replaced(&self) -> bool {
         self.replaced.is_some()
+    }
+
+    pub(crate) const fn is_image_input(&self) -> bool {
+        matches!(
+            self.category,
+            LayoutElementCategory::FormControl(LayoutFormControlKind::Input(
+                LayoutInputControlKind::Image
+            ))
+        )
     }
 
     pub(crate) fn is_select_listbox(&self) -> bool {
@@ -603,7 +645,7 @@ pub trait LayoutSource {
         style::context::QuirksMode::NoQuirks
     }
     /// Whether the embedding context disables user scrolling of this viewport,
-    /// including its scrollbar UI and gutters, independently of CSS overflow.
+    /// including its overlay scrollbar controls, independently of CSS overflow.
     /// Sampled for this layout pass; descendant scroll containers and
     /// programmatic viewport scrolling keep their ordinary behavior.
     fn disables_viewport_user_scrolling(&self) -> bool {
@@ -618,6 +660,11 @@ pub trait LayoutSource {
     fn element_semantics(&self, node: Self::NodeId) -> Option<LayoutElementSemantics>;
     fn text(&self, node: Self::NodeId) -> Option<&str>;
     fn label(&self, node: Self::NodeId) -> String;
+
+    /// Visible label for a native listbox option or group heading.
+    fn listbox_item_label(&self, _node: Self::NodeId) -> Arc<str> {
+        Arc::from("")
+    }
 
     /// Returns a link owned by this element, with its URL resolved against the
     /// document base. Ancestor links are handled by the export projection.

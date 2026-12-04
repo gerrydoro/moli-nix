@@ -57,6 +57,8 @@ pub(crate) struct DocumentResourceLoaderAuthority {
 struct DocumentResourceLoaderLifecycle {
     state: DocumentResourceLoaderState,
     context: DocumentFetchContext,
+    network_output: crate::network::ResourceNetworkOutput,
+    frame_id: Option<String>,
 }
 
 impl DocumentResourceLoaderAuthority {
@@ -136,6 +138,67 @@ pub(crate) enum DocumentResourceAuthoritySource {
 }
 
 impl DocumentResourceLoader {
+    pub(crate) fn service_worker_context(
+        &self,
+        browser_context_runtime: crate::runtime::RendererBrowserContextRuntime,
+        client_id: crate::service_worker_runtime::ServiceWorkerClientId,
+    ) -> crate::network::ResourceServiceWorkerContext {
+        crate::network::ResourceServiceWorkerContext {
+            browser_context_runtime,
+            client_id,
+            document_url: self.fetch_context().document_url().clone(),
+        }
+    }
+
+    pub(crate) fn from_authority(
+        request_client: ResourceRequestClient,
+        authority: Arc<DocumentResourceLoaderAuthority>,
+    ) -> Self {
+        Self {
+            request_client,
+            authority,
+        }
+    }
+
+    pub(crate) fn bind_resource_output(
+        &self,
+        mut network_output: crate::network::ResourceNetworkOutput,
+        interception: Option<crate::network::interception_output::ResourceInterceptionContext>,
+        frame_id: Option<String>,
+    ) {
+        network_output.set_protocol(interception);
+        let mut lifecycle = self.authority.lifecycle.lock();
+        lifecycle.network_output = network_output;
+        lifecycle.frame_id = frame_id;
+    }
+
+    pub(crate) fn bind_interception_context(
+        &self,
+        interception: Option<crate::network::interception_output::ResourceInterceptionContext>,
+        frame_id: Option<String>,
+    ) {
+        let mut lifecycle = self.authority.lifecycle.lock();
+        lifecycle.network_output.set_protocol(interception);
+        lifecycle.frame_id = frame_id;
+    }
+
+    pub(crate) fn network_output(&self) -> crate::network::ResourceNetworkOutput {
+        self.authority.lifecycle.lock().network_output.clone()
+    }
+
+    pub(crate) fn interception_context(
+        &self,
+    ) -> (
+        Option<crate::network::interception_output::ResourceInterceptionContext>,
+        Option<String>,
+    ) {
+        let lifecycle = self.authority.lifecycle.lock();
+        (
+            lifecycle.network_output.protocol(),
+            lifecycle.frame_id.clone(),
+        )
+    }
+
     pub(crate) fn identity(&self) -> DocumentResourceLoaderIdentity {
         DocumentResourceLoaderIdentity(self.authority.id)
     }
@@ -172,12 +235,14 @@ impl DocumentResourceLoader {
             lifecycle: Mutex::new(DocumentResourceLoaderLifecycle {
                 state: DocumentResourceLoaderState::Active,
                 context,
+                network_output: Default::default(),
+                frame_id: None,
             }),
             loads,
             allows_local_files,
         });
         Self {
-            request_client: request_client.with_document_file_authority(&authority),
+            request_client: request_client.with_document_authority(&authority),
             authority,
         }
     }
@@ -249,7 +314,7 @@ impl DocumentResourceLoader {
             request_client = request_client.with_shared_browser_site_context(browser_site_context);
         }
         Self {
-            request_client: request_client.with_document_file_authority(&self.authority),
+            request_client: request_client.with_document_authority(&self.authority),
             authority: Arc::clone(&self.authority),
         }
     }
@@ -330,6 +395,14 @@ impl DocumentResourceLoader {
             self.request_client.frozen_request_client(),
             cancel_handle,
         )
+    }
+
+    pub(crate) fn cancel_document_loads(&self) -> usize {
+        self.authority.loads.cancel_document_loads()
+    }
+
+    pub(crate) fn adopt_resource_loads(&self, loads: &ResourceLoadRegistry) {
+        loads.transfer_existing_loads_to(&self.authority.loads);
     }
 
     /// Registers a keepalive whose completion is network-only by

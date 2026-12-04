@@ -6,8 +6,7 @@ use moli_web_mime::{
 };
 use url::Url;
 
-use crate::network::ResourceRequestClient;
-use crate::service_worker_runtime::{ServiceWorkerClientId, ServiceWorkerRequestDestination};
+use crate::network::{ResourceRequestClient, ResourceServiceWorkerContext};
 use crate::subresource_integrity::response_matches_subresource_integrity_metadata;
 use crate::types::{
     AsyncSubresourceFetchResponseFilter, SubresourceRequestInitiatorType, SubresourceResourceType,
@@ -30,20 +29,12 @@ pub(crate) use moli_stylesheet_blocking::{
 };
 
 #[derive(Clone)]
-pub(crate) struct ServiceWorkerStylesheetFetchContext {
-    pub(crate) browser_context_runtime: crate::runtime::RendererBrowserContextRuntime,
-    pub(crate) client_id: ServiceWorkerClientId,
-}
-
-#[derive(Clone)]
 pub(crate) struct RendererStylesheetFetcher {
     loader: crate::network::context::DocumentResourceLoader,
-    service_worker_context: Option<ServiceWorkerStylesheetFetchContext>,
+    service_worker_context: Option<ResourceServiceWorkerContext>,
     request_resource_type: moli_fetch::RequestResourceType,
     link_preload: bool,
     csp_context: Option<crate::content_security_policy::StylesheetFetchCspContext>,
-    interception: Option<crate::network::interception_output::ResourceInterceptionContext>,
-    frame_id: Option<String>,
     request_initiator_type: SubresourceRequestInitiatorType,
     quirks_mode: style::context::QuirksMode,
 }
@@ -66,16 +57,6 @@ impl RendererStylesheetFetcher {
         self
     }
 
-    pub(crate) fn with_interception(
-        mut self,
-        context: Option<crate::network::interception_output::ResourceInterceptionContext>,
-        frame_id: Option<String>,
-    ) -> Self {
-        self.interception = context;
-        self.frame_id = frame_id;
-        self
-    }
-
     pub(crate) fn resource_loader(&self) -> &crate::network::context::DocumentResourceLoader {
         &self.loader
     }
@@ -92,7 +73,7 @@ impl RendererStylesheetFetcher {
 
     pub(crate) fn new(
         loader: crate::network::context::DocumentResourceLoader,
-        service_worker_context: Option<ServiceWorkerStylesheetFetchContext>,
+        service_worker_context: Option<ResourceServiceWorkerContext>,
     ) -> Self {
         Self {
             loader,
@@ -100,8 +81,6 @@ impl RendererStylesheetFetcher {
             request_resource_type: moli_fetch::RequestResourceType::CssStyleSheet,
             link_preload: false,
             csp_context: None,
-            interception: None,
-            frame_id: None,
             request_initiator_type: SubresourceRequestInitiatorType::Parser,
             quirks_mode: style::context::QuirksMode::NoQuirks,
         }
@@ -109,7 +88,7 @@ impl RendererStylesheetFetcher {
 
     pub(crate) fn for_speculative_preload(
         loader: crate::network::context::DocumentResourceLoader,
-        service_worker_context: Option<ServiceWorkerStylesheetFetchContext>,
+        service_worker_context: Option<ResourceServiceWorkerContext>,
         request_resource_type: moli_fetch::RequestResourceType,
         link_preload: bool,
     ) -> Self {
@@ -119,8 +98,6 @@ impl RendererStylesheetFetcher {
             request_resource_type,
             link_preload,
             csp_context: None,
-            interception: None,
-            frame_id: None,
             request_initiator_type: SubresourceRequestInitiatorType::Parser,
             quirks_mode: style::context::QuirksMode::NoQuirks,
         }
@@ -169,13 +146,9 @@ impl StylesheetFetcher for RendererStylesheetFetcher {
                 ))
             });
         }
-        let authority = self.loader.clone();
-        let interception = self.interception.clone();
-        let frame_id = self.frame_id.clone();
         let request_initiator_type = self.request_initiator_type;
         let loader = self.loader.request_client().clone();
         let request_origin = self.loader.fetch_context().request_origin();
-        let resource_task_runner = self.loader.task_runner();
         let service_worker_context = self.service_worker_context.clone();
         let request_resource_type = self.request_resource_type;
         let link_preload = self.link_preload;
@@ -187,7 +160,6 @@ impl StylesheetFetcher for RendererStylesheetFetcher {
             fetch_stylesheet_readiness_with_service_worker(
                 loader,
                 request_origin,
-                resource_task_runner,
                 document_url,
                 url,
                 options,
@@ -195,9 +167,6 @@ impl StylesheetFetcher for RendererStylesheetFetcher {
                 request_resource_type,
                 link_preload,
                 csp_check,
-                authority,
-                interception,
-                frame_id,
                 request_initiator_type,
             )
             .await
@@ -228,17 +197,13 @@ impl StylesheetFetcher for RendererStylesheetFetcher {
 pub(crate) async fn fetch_stylesheet_readiness_with_service_worker(
     loader: ResourceRequestClient,
     request_origin: moli_url::WebOrigin,
-    resource_task_runner: crate::network::RendererResourceTaskRunner,
     document_url: Url,
     url: Url,
     options: StylesheetFetchOptions,
-    service_worker_context: Option<ServiceWorkerStylesheetFetchContext>,
+    service_worker_context: Option<ResourceServiceWorkerContext>,
     request_resource_type: moli_fetch::RequestResourceType,
     link_preload: bool,
     csp_check: Option<crate::content_security_policy::StylesheetRequestCspCheck>,
-    authority: crate::network::context::DocumentResourceLoader,
-    interception: Option<crate::network::interception_output::ResourceInterceptionContext>,
-    frame_id: Option<String>,
     request_initiator_type: SubresourceRequestInitiatorType,
 ) -> StylesheetFetchTerminal {
     let mut request = stylesheet_readiness_request(
@@ -284,112 +249,23 @@ pub(crate) async fn fetch_stylesheet_readiness_with_service_worker(
             loader.web_security_disabled(),
         )
     };
-    if let Some(context) = service_worker_context {
-        match context
-            .browser_context_runtime
-            .fetch_service_worker_subresource_for_client_with_metadata(
-                context.client_id,
-                document_url.clone(),
-                &request,
-                &loader,
-                resource_task_runner,
-                ServiceWorkerRequestDestination::Style,
-                SubresourceResourceType::Stylesheet,
-            )
-            .await
-        {
-            Ok(Some(response)) => {
-                let response_provenance = StylesheetResponseProvenance::ServiceWorker {
-                    filter: response.response_filter,
-                };
-                return terminal_from_response(*response.response, response_provenance);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                return StylesheetFetchTerminal::network_error(format!(
-                    "failed to fetch stylesheet `{url}` through service worker: {error}"
-                ));
-            }
-        }
-    }
-    if loader
-        .page_network_policy()
-        .should_intercept_subresource(SubresourceResourceType::Stylesheet)
-        && matches!(request.url.scheme(), "http" | "https")
-    {
-        let Some(context) = interception else {
-            return StylesheetFetchTerminal::network_error(
-                "stylesheet interception has no protocol output owner",
-            );
-        };
-        let cancel = moli_fetch::FetchCancelHandle::new();
-        let Some(load) = authority.register_load(
-            crate::network::loads::ResourceLoadKind::Stylesheet,
-            crate::network::loads::ResourceLoadDisposition::Ordinary,
-            Some(cancel.clone()),
-        ) else {
-            return StylesheetFetchTerminal::network_error("net::ERR_ABORTED");
-        };
-        let info = crate::types::PendingSubresourceFetchInfo {
-            internal_id: crate::network::interception_control::next_subresource_request_id(),
-            network_request_handle: Some(
-                crate::network::interception_control::next_subresource_network_handle(),
-            ),
-            frame_id,
-            document_url,
-            url: request.url.clone(),
-            websocket_socket_id: None,
-            method: request.method.clone(),
-            request_headers: request.request_headers.clone(),
-            request_body: None,
-            request_body_bytes: None,
-            resource_type: SubresourceResourceType::Stylesheet,
-            request_cookie_report: None,
-        };
-        let completed = crate::network_host::controlled_resource::ControlledResourceLoad::new(
-            context,
+    let completed = loader
+        .fetch_resource_text_with_service_worker(
             request,
-            info,
-            load,
-            cancel,
+            SubresourceResourceType::Stylesheet,
             request_initiator_type,
+            None,
+            service_worker_context,
         )
-        .run()
         .await;
-        let terminal = match completed.result {
-            Ok(response) => {
-                let bytes = match completed.network_record.outcome() {
-                    crate::types::SubresourceNetworkOutcome::Success { response_body, .. } => {
-                        response_body
-                            .materialize_bytes()
-                            .map(Some)
-                            .map_err(|error| error.to_string())
-                    }
-                    _ => Ok(None),
-                };
-                match bytes {
-                    Ok(Some(bytes)) => terminal_from_response(
-                        crate::protocol_types::NavigationResponse::from_head_and_materialized_body(
-                            response.head(),
-                            moli_fetch::ResponseBody::materialized_bytes(bytes),
-                        ),
-                        StylesheetResponseProvenance::Network,
-                    ),
-                    Ok(None) => terminal_from_response(
-                        response.into(),
-                        StylesheetResponseProvenance::Network,
-                    ),
-                    Err(error) => StylesheetFetchTerminal::network_error(error),
-                }
-            }
-            Err(error) => StylesheetFetchTerminal::network_error(error),
-        };
-        return terminal.with_observed_network();
-    }
-    match loader.fetch_text_stream(request).await {
-        Ok(response) => {
-            terminal_from_response(response.into(), StylesheetResponseProvenance::Network)
+    let provenance = match completed.source {
+        crate::network::ResourceResponseSource::Network => StylesheetResponseProvenance::Network,
+        crate::network::ResourceResponseSource::ServiceWorker(filter) => {
+            StylesheetResponseProvenance::ServiceWorker { filter }
         }
+    };
+    match completed.response {
+        Ok(response) => terminal_from_response(response.into(), provenance),
         Err(error) => StylesheetFetchTerminal::network_error(format!(
             "failed to fetch stylesheet `{url}`: {error}"
         )),

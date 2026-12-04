@@ -1,17 +1,14 @@
 use std::{collections::VecDeque, fmt::Debug, hash::Hash};
 
 use crate::{
-    LayoutBoxId, LayoutDisplay, LayoutOutputBoxId, LayoutPoint, LayoutRect, LayoutScrollbarAxis,
-    LayoutSize, LayoutTransform2D, LayoutViewport, LayoutWorld,
+    LayoutBoxId, LayoutDisplay, LayoutOutputBoxId, LayoutPoint, LayoutRect, LayoutSize,
+    LayoutTransform2D, LayoutViewport, LayoutWorld,
     inline::InlineLineFragment,
     style::{LayoutOverflowMode, ResolvedLayoutTransform},
 };
 use taffy::CoreStyle;
 
-/// Geometry needed to resolve scrollable overflow and no other projection
-/// concern. Keeping this sidecar smaller than `OutputProjection` lets automatic
-/// scrollbar feedback converge without allocating sources, fragments, clips,
-/// paint order, diagnostics, or hit-test state on every numeric iteration.
+/// Local geometry used to resolve scrollable overflow.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OverflowBoxGeometry {
     pub(crate) border_box: LayoutRect,
@@ -20,19 +17,13 @@ pub(crate) struct OverflowBoxGeometry {
     pub(crate) margin_box: LayoutRect,
     pub(crate) resolved_transform: ResolvedLayoutTransform,
     pub(crate) local_scrollport: LayoutRect,
-    pub(crate) vertical_gutter: f32,
-    pub(crate) vertical_leading_gutter: f32,
-    pub(crate) horizontal_gutter: f32,
-    pub(crate) horizontal_leading_gutter: f32,
     local_overflow: LayoutRect,
 }
 
 /// Scrollable overflow with local geometry and an incremental dependency walk.
 ///
-/// The initial build touches each numeric box and overflow edge once. After a
-/// scrollbar changes layout, callers provide the boxes Taffy actually touched;
-/// a worklist expands only through their overflow ancestors. Unaffected local
-/// geometry and descendant aggregates remain reusable across feedback turns.
+/// The initial build visits each numeric box and overflow edge once. Retained
+/// layouts refresh only the touched boxes and their overflow ancestors.
 /// The owning numeric tree is discarded when box indices or layout links
 /// change, so each array uses the current world's box indices.
 #[derive(Debug)]
@@ -106,26 +97,6 @@ impl OverflowProjection {
         LayoutSize::new(scrollport.width.max(width), scrollport.height.max(height))
     }
 
-    pub(crate) fn overflowing_axes<N>(&self, world: &LayoutWorld<N>, index: usize) -> (bool, bool)
-    where
-        N: Copy + Debug + Eq + Hash,
-    {
-        if !establishes_scroll_container(world, world.boxes.id_at(index)) {
-            return (false, false);
-        }
-        let geometry = self.geometries[index];
-        let size = self.scroll_size(index, world.boxes[index].style.reversed_scroll_axes());
-        let horizontal_range = size.width - geometry.local_scrollport.width;
-        let vertical_range = size.height - geometry.local_scrollport.height;
-        (
-            horizontal_range > f32::EPSILON,
-            vertical_range > f32::EPSILON,
-        )
-    }
-
-    /// Reprojects the boxes changed by numeric layout and their overflow
-    /// ancestors. The returned identities are exactly the boxes whose current
-    /// overflow state may need another automatic-scrollbar admission check.
     pub(crate) fn refresh<N>(
         &mut self,
         world: &LayoutWorld<N>,
@@ -263,7 +234,7 @@ impl OverflowProjection {
             // Clip/visible does not establish a scroll container. Clip just
             // that physical axis and keep overflow on the other axis. Native
             // controls and scrolling mechanisms still clip both axes.
-            let independent_clip = !establishes_scroll_container(world, child)
+            let independent_clip = !world.establishes_scroll_container(child)
                 && modes.contains(&LayoutOverflowMode::Clip);
             if !independent_clip || modes[0] == LayoutOverflowMode::Clip {
                 visual_overflow.x = geometry.border_box.x;
@@ -293,7 +264,7 @@ impl OverflowProjection {
             LayoutDisplay::Grid | LayoutDisplay::InlineGrid
         );
         let scrolls_in_flow_bounds =
-            !parent_is_grid && establishes_scroll_container(world, world.boxes.id_at(parent_index));
+            !parent_is_grid && world.establishes_scroll_container(world.boxes.id_at(parent_index));
         let margin_bounds = if parent_is_grid {
             // Grid tracks already supply the untransformed area. Keep the
             // item's margin bounds in the same space as its transformed box.
@@ -373,30 +344,12 @@ fn local_box_rects(layout: taffy::Layout) -> (LayoutRect, LayoutRect, LayoutRect
     (border_box, padding_box, content_box)
 }
 
-fn content_size_after_gutters(
-    content_box: LayoutRect,
-    vertical_gutter: f32,
-    horizontal_gutter: f32,
-) -> LayoutSize {
-    LayoutSize::new(
-        (content_box.width - vertical_gutter).max(0.0),
-        (content_box.height - horizontal_gutter).max(0.0),
-    )
-}
-
 pub(crate) fn query_content_box_size<N>(world: &LayoutWorld<N>, id: LayoutBoxId) -> LayoutSize
 where
     N: Copy + Debug + Eq + Hash,
 {
     let (_, _, content_box) = local_box_rects(world.boxes[id].final_layout);
-    if id == world.root {
-        return LayoutSize::new(content_box.width, content_box.height);
-    }
-    content_size_after_gutters(
-        content_box,
-        scrollbar_gutter_thickness(world, id, LayoutScrollbarAxis::Vertical),
-        scrollbar_gutter_thickness(world, id, LayoutScrollbarAxis::Horizontal),
-    )
+    LayoutSize::new(content_box.width, content_box.height)
 }
 
 pub(crate) fn project_box<N>(
@@ -410,20 +363,7 @@ where
     let layout_box = &world.boxes[id];
     let layout = layout_box.final_layout;
     let is_root = id == world.root;
-    let (border_box, padding_box, mut content_box) = local_box_rects(layout);
-    let vertical_gutter = scrollbar_gutter_thickness(world, id, LayoutScrollbarAxis::Vertical);
-    let vertical_leading_gutter =
-        scrollbar_leading_gutter_thickness(world, id, LayoutScrollbarAxis::Vertical);
-    let horizontal_gutter = scrollbar_gutter_thickness(world, id, LayoutScrollbarAxis::Horizontal);
-    let horizontal_leading_gutter =
-        scrollbar_leading_gutter_thickness(world, id, LayoutScrollbarAxis::Horizontal);
-    if !is_root {
-        let size = content_size_after_gutters(content_box, vertical_gutter, horizontal_gutter);
-        content_box.width = size.width;
-        content_box.height = size.height;
-        content_box.x += vertical_leading_gutter;
-        content_box.y += horizontal_leading_gutter;
-    }
+    let (border_box, padding_box, content_box) = local_box_rects(layout);
     let margin_box = outset_rect(
         border_box,
         layout.margin.top,
@@ -434,15 +374,16 @@ where
     let resolved_transform = layout_box
         .style
         .resolved_2d_transform(border_box.width, border_box.height);
-    let local_scrollport = scrollport_for_box(
-        is_root,
-        viewport,
-        padding_box,
-        vertical_gutter,
-        vertical_leading_gutter,
-        horizontal_gutter,
-        horizontal_leading_gutter,
-    );
+    let local_scrollport = if is_root {
+        LayoutRect::new(
+            0.0,
+            0.0,
+            viewport.css_width as f32,
+            viewport.css_height as f32,
+        )
+    } else {
+        padding_box
+    };
     // Taffy's scrollable_overflow_rect is relative to a logical scroll origin,
     // not the physical top-left. It also already aggregates descendants.
     // Reusing its right/bottom here both mirrors mixed-direction overflow and
@@ -453,18 +394,18 @@ where
     if is_root {
         local_overflow = local_overflow.union(padding_box);
     }
-    if let Some(taffy::DetailedLayoutInfo::Grid(grid)) = world.native_grid_details.get(&id) {
-        // Track positions already include physical border/padding/gaps and
+    if let Some(grid) = world.grid_layout_outputs.get(&id) {
+        // Track bounds already include physical border/padding/gaps and
         // alignment. Empty or undersized items must not erase a large grid
         // area, and overflowing items must not enlarge that untransformed area.
         let reversed = layout_box.style.reversed_scroll_axes();
-        let padding = if establishes_scroll_container(world, id) {
+        let padding = if world.establishes_scroll_container(id) {
             layout.padding
         } else {
             taffy::Rect::ZERO
         };
         let (left, right) = grid_track_overflow_axis(
-            &grid.columns.positions,
+            grid.track_bounds.horizontal_components(),
             local_overflow.x,
             local_overflow.right(),
             if reversed.x {
@@ -475,7 +416,7 @@ where
             reversed.x,
         );
         let (top, bottom) = grid_track_overflow_axis(
-            &grid.rows.positions,
+            grid.track_bounds.vertical_components(),
             local_overflow.y,
             local_overflow.bottom(),
             if reversed.y {
@@ -488,25 +429,10 @@ where
         local_overflow = LayoutRect::new(left, top, right - left, bottom - top);
     }
     if let Some(context) = layout_box.inline_layout.as_ref() {
-        let origin = LayoutPoint::new(
-            layout.border.left
-                + layout.padding.left
-                + if is_root {
-                    0.0
-                } else {
-                    vertical_leading_gutter
-                },
-            layout.border.top
-                + layout.padding.top
-                + if is_root {
-                    0.0
-                } else {
-                    horizontal_leading_gutter
-                },
-        );
+        let origin = world.inline_content_origin(id);
         let inline_bounds = |rect| {
             let rect = offset_rect(rect, origin);
-            if establishes_scroll_container(world, id) {
+            if world.establishes_scroll_container(id) {
                 extend_end_padding(
                     rect,
                     layout.padding,
@@ -543,10 +469,6 @@ where
         margin_box,
         resolved_transform,
         local_scrollport,
-        vertical_gutter,
-        vertical_leading_gutter,
-        horizontal_gutter,
-        horizontal_leading_gutter,
         local_overflow,
     }
 }
@@ -567,18 +489,16 @@ fn inline_scrollable_rect(
 }
 
 fn grid_track_overflow_axis(
-    tracks: &[taffy::Line<f32>],
+    bounds: taffy::Line<f32>,
     start: f32,
     end: f32,
     end_padding: f32,
     reversed: bool,
 ) -> (f32, f32) {
-    tracks.iter().fold((start, end), |(start, end), track| {
-        (
-            start.min(track.start - if reversed { end_padding } else { 0.0 }),
-            end.max(track.end + if reversed { 0.0 } else { end_padding }),
-        )
-    })
+    (
+        start.min(bounds.start - if reversed { end_padding } else { 0.0 }),
+        end.max(bounds.end + if reversed { 0.0 } else { end_padding }),
+    )
 }
 
 fn extend_end_padding(
@@ -605,59 +525,6 @@ fn extend_end_padding(
     rect.width += x;
     rect.height += y;
     rect
-}
-
-fn scrollbar_gutter_thickness<N>(
-    world: &LayoutWorld<N>,
-    id: LayoutBoxId,
-    axis: LayoutScrollbarAxis,
-) -> f32
-where
-    N: Copy + Debug + Eq + Hash,
-{
-    if id == world.root {
-        world
-            .viewport_scroll_policy
-            .scrollbar_gutter_thickness(axis)
-    } else if world.is_viewport_defining_body(id) {
-        0.0
-    } else {
-        world.boxes[id].style.scrollbar_gutter_thickness(axis)
-    }
-}
-
-fn scrollbar_leading_gutter_thickness<N>(
-    world: &LayoutWorld<N>,
-    id: LayoutBoxId,
-    axis: LayoutScrollbarAxis,
-) -> f32
-where
-    N: Copy + Debug + Eq + Hash,
-{
-    if id == world.root {
-        world
-            .viewport_scroll_policy
-            .scrollbar_leading_gutter_thickness(axis)
-    } else if world.is_viewport_defining_body(id) {
-        0.0
-    } else {
-        world.boxes[id]
-            .style
-            .scrollbar_leading_gutter_thickness(axis, false)
-    }
-}
-
-fn establishes_scroll_container<N>(world: &LayoutWorld<N>, id: LayoutBoxId) -> bool
-where
-    N: Copy + Debug + Eq + Hash,
-{
-    if id == world.root {
-        world.viewport_scroll_policy.establishes_scroll_container()
-    } else if world.is_viewport_defining_body(id) {
-        false
-    } else {
-        world.boxes[id].style.establishes_scroll_container()
-    }
 }
 
 fn clips_overflow<N>(world: &LayoutWorld<N>, id: LayoutBoxId) -> bool
@@ -714,29 +581,4 @@ pub(crate) fn offset_rect(rect: LayoutRect, offset: LayoutPoint) -> LayoutRect {
         rect.width,
         rect.height,
     )
-}
-
-fn scrollport_for_box(
-    is_root: bool,
-    viewport: LayoutViewport,
-    padding_box: LayoutRect,
-    vertical_gutter: f32,
-    vertical_leading_gutter: f32,
-    horizontal_gutter: f32,
-    horizontal_leading_gutter: f32,
-) -> LayoutRect {
-    if is_root {
-        return LayoutRect::new(
-            0.0,
-            0.0,
-            (viewport.css_width as f32 - vertical_gutter).max(0.0),
-            (viewport.css_height as f32 - horizontal_gutter).max(0.0),
-        );
-    }
-    let mut scrollport = padding_box;
-    scrollport.width = (scrollport.width - vertical_gutter).max(0.0);
-    scrollport.height = (scrollport.height - horizontal_gutter).max(0.0);
-    scrollport.x += vertical_leading_gutter;
-    scrollport.y += horizontal_leading_gutter;
-    scrollport
 }

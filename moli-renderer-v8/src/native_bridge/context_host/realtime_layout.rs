@@ -2,30 +2,37 @@
 use std::collections::HashMap;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     rc::Rc,
 };
 
+#[cfg(feature = "devtools")]
+use moli_layout::{
+    FrozenLayoutTree, LayoutRect, PaintCaptureRequest, PaintSnapshot, RetainedLayoutWorld,
+};
 use moli_layout::{
     LayoutCssImageReference, LayoutError, LayoutFlushReason, LayoutPassRequest, LayoutPassResult,
-    LayoutSourceChange, LayoutViewport, ScrollProjectionRefresh,
+    LayoutSourceChange, LayoutViewport,
 };
-use style::servo::restyle_damage::ServoRestyleDamage;
 
+#[cfg(feature = "devtools")]
+use super::layout_snapshot::LatestLayoutTreeCache;
 use super::realtime_animation_frames::RealtimeAnimationFrames;
 use super::realtime_environment::RealtimeEnvironmentState;
 use super::realtime_events::RealtimeRenderingEvents;
 use super::realtime_rendering::RealtimeFrameState;
 #[cfg(feature = "devtools")]
 use super::screencast_paint::{RendererScreencastPaintSession, ScreenPaintConsumers};
-use super::{OwnerDispatchScope, PageScriptHost, WindowDocumentTaskTarget};
+use super::{PageScriptHost, WindowDocumentTaskTarget};
 use crate::{
     document_runtime::DomHandle,
     layout_renderer::{
-        LayoutPassFeedback, ScreenLayoutFeedback, screen_targets_allow_layout_reuse,
+        DocumentLayoutRevisions, LayoutPassFeedback, ScreenLayoutEnvironment, ScreenLayoutFeedback,
     },
-    style_engine::{StyleInvalidationScope, StyloStyleEnvironment},
+    style_engine::StyleInvalidationScope,
 };
 
+mod screen_update;
 #[cfg(test)]
 mod test_support;
 
@@ -42,9 +49,8 @@ pub(crate) struct PreparedLayoutPublication(LayoutPublication);
 enum LayoutPublication {
     LegacyLatest(DomHandle),
     CurrentScreen {
-        document: DomHandle,
-        inputs: ScreenLayoutInputs,
-        source_dom_version: u64,
+        context: ScreenLayoutContext,
+        documents: Vec<DocumentLayoutInputs>,
         retain_paint: bool,
     },
     Transient,
@@ -85,8 +91,10 @@ impl PreparedLayoutPublication {
 /// Screen paint consumers request optional data on the document's publication.
 pub(super) struct RealtimeLayoutState {
     non_dom_revision: Cell<Option<u64>>,
-    scroll_projection_dirty: Cell<bool>,
-    published: RefCell<Option<ScreenLayoutInputs>>,
+    dirty_scroll_documents: RefCell<HashSet<DomHandle>>,
+    // Completing a page pass admits post-layout work. Reuse is checked against
+    // the live inputs of each Document.
+    has_complete_publication: Cell<bool>,
     css_images: RefCell<Rc<[LayoutCssImageReference<DomHandle>]>>,
     css_images_need_preparation: Cell<bool>,
     #[cfg(feature = "devtools")]
@@ -95,6 +103,10 @@ pub(super) struct RealtimeLayoutState {
     working_set_metrics: RefCell<
         std::collections::HashMap<DomHandle, crate::layout_renderer::NativeLayoutWorkingSetMetrics>,
     >,
+    #[cfg(test)]
+    last_solved_documents: RefCell<HashSet<DomHandle>>,
+    #[cfg(test)]
+    last_checked_documents: RefCell<Vec<DomHandle>>,
     pub(super) frame: RefCell<RealtimeFrameState>,
     pub(super) animation_frames: RefCell<RealtimeAnimationFrames>,
     pub(super) environment: RefCell<RealtimeEnvironmentState>,
@@ -106,14 +118,18 @@ impl Default for RealtimeLayoutState {
     fn default() -> Self {
         Self {
             non_dom_revision: Cell::new(Some(0)),
-            scroll_projection_dirty: Cell::new(false),
-            published: RefCell::new(None),
+            dirty_scroll_documents: RefCell::default(),
+            has_complete_publication: Cell::new(false),
             css_images: RefCell::default(),
             css_images_need_preparation: Cell::new(false),
             #[cfg(feature = "devtools")]
             screen_paint_consumers: ScreenPaintConsumers::default(),
             #[cfg(test)]
             working_set_metrics: RefCell::default(),
+            #[cfg(test)]
+            last_solved_documents: RefCell::default(),
+            #[cfg(test)]
+            last_checked_documents: RefCell::default(),
             frame: RefCell::new(RealtimeFrameState::default()),
             animation_frames: RefCell::new(RealtimeAnimationFrames::default()),
             environment: RefCell::new(RealtimeEnvironmentState::default()),
@@ -142,49 +158,40 @@ impl RealtimeLayoutState {
     }
 
     pub(super) fn clear_publication(&self) {
-        self.published.borrow_mut().take();
+        self.has_complete_publication.set(false);
+        self.dirty_scroll_documents.borrow_mut().clear();
         self.css_images.take();
         self.css_images_need_preparation.set(false);
         #[cfg(test)]
         self.working_set_metrics.borrow_mut().clear();
+        #[cfg(test)]
+        self.last_solved_documents.borrow_mut().clear();
+        #[cfg(test)]
+        self.last_checked_documents.borrow_mut().clear();
     }
 
     pub(super) fn reset(&self) {
         self.clear_publication();
         self.non_dom_revision.set(Some(0));
-        self.scroll_projection_dirty.set(false);
         self.frame.borrow_mut().retire_document();
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct DocumentLayoutInputs {
     document: DomHandle,
+    frame: Option<DomHandle>,
     root: Option<DomHandle>,
     target: Option<WindowDocumentTaskTarget>,
-    dom_revision: u64,
-    stylesheet_sources: u64,
+    revisions: DocumentLayoutRevisions,
 }
 
-#[derive(Debug, PartialEq)]
-struct ScreenLayoutInputs {
-    non_dom: u64,
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenLayoutContext {
+    document: DomHandle,
     viewport: LayoutViewport,
-    environment: StyloStyleEnvironment,
-    scrollbars_hidden: bool,
-    // Membership and exact owners are inputs. Child viewports are results of
-    // the parent pass and must not invalidate their own successful publication.
-    documents: Vec<DocumentLayoutInputs>,
-}
-
-impl ScreenLayoutInputs {
-    fn permits_reuse(&self) -> bool {
-        // Existing source counters saturate. At exhaustion, rebuilding is
-        // preferable to falsely treating different inputs as equal.
-        self.documents.iter().all(|document| {
-            document.dom_revision != u64::MAX && document.stylesheet_sources != u64::MAX
-        })
-    }
+    environment: ScreenLayoutEnvironment,
+    source_dom_version: u64,
 }
 
 impl PageScriptHost {
@@ -216,70 +223,44 @@ impl PageScriptHost {
             .realtime_layout_state
             .as_ref()
             .expect("Realtime policy installs its document state");
-        let inputs = self.screen_layout_inputs(state)?;
-        self.prepare_current_screen_styles(&inputs);
-        Ok(self.prepare_current_screen_publication(state, document, inputs))
-    }
-
-    fn prepare_current_screen_publication(
-        &self,
-        state: &RealtimeLayoutState,
-        document: DomHandle,
-        inputs: ScreenLayoutInputs,
-    ) -> PreparedLayoutPublication {
-        if inputs.documents[0].root.is_none() {
+        let context = self.screen_layout_context(state)?;
+        let documents = self.screen_capture_inputs(context.environment);
+        if documents[0].root.is_none() {
             self.clear_realtime_layout_working_sets();
         }
-        let retain_paint = state.has_screen_paint_consumers();
-        PreparedLayoutPublication(LayoutPublication::CurrentScreen {
-            document,
-            inputs,
-            source_dom_version: self.dom_host().dom_version(),
-            retain_paint,
-        })
+        for input in &documents {
+            self.drain_pending_style_invalidations_for_computed_style_read_for_document(
+                input.document,
+            );
+        }
+        Ok(PreparedLayoutPublication(
+            LayoutPublication::CurrentScreen {
+                context,
+                documents,
+                retain_paint: state.has_screen_paint_consumers(),
+            },
+        ))
     }
 
     pub(crate) fn finish_layout_publication(
         &self,
         publication: PreparedLayoutPublication,
-        mut pass: LayoutPassResult<DomHandle>,
-        feedback: LayoutPassFeedback<'_>,
+        pass: LayoutPassResult<DomHandle>,
+        mut feedback: LayoutPassFeedback<'_>,
     ) -> Result<(), LayoutError> {
         match publication.0 {
             LayoutPublication::LegacyLatest(document) => {
-                self.publish_layout_pass_for_document(document, pass, false);
-            }
-            LayoutPublication::CurrentScreen {
-                document,
-                inputs,
-                source_dom_version,
-                retain_paint,
-            } => {
-                let state = self.realtime_layout_state.as_ref().ok_or_else(|| {
-                    LayoutError::source_contract(
-                        "screen layout",
-                        "layout policy changed during pass",
-                    )
-                })?;
-                if pass.viewport != inputs.viewport
-                    || self.dom_host().dom_version() != source_dom_version
-                    || self.screen_layout_inputs(state)? != inputs
-                {
-                    return Err(LayoutError::source_contract(
-                        "screen layout",
-                        "source inputs or Document owners changed during layout",
-                    ));
-                }
-                let images = pass.take_css_image_references();
-                self.publish_layout_pass_for_document(
+                self.publish_legacy_layout_pass(
                     document,
                     pass,
-                    retain_paint && state.has_screen_paint_consumers(),
+                    std::mem::take(&mut feedback.embedded),
                 );
-                state.css_images_need_preparation.set(!images.is_empty());
-                *state.css_images.borrow_mut() = images.into();
-                self.did_publish_screen_layout(state, inputs, feedback.commit());
             }
+            LayoutPublication::CurrentScreen {
+                context,
+                documents,
+                retain_paint,
+            } => self.finish_screen_capture(context, documents, retain_paint, pass, feedback)?,
             LayoutPublication::Transient => {}
         }
         Ok(())
@@ -303,9 +284,8 @@ impl PageScriptHost {
 
     fn did_publish_screen_layout(
         &self,
-        state: &RealtimeLayoutState,
-        inputs: ScreenLayoutInputs,
-        mut feedback: ScreenLayoutFeedback,
+        _state: &RealtimeLayoutState,
+        feedback: ScreenLayoutFeedback,
     ) {
         if moli_trace::cpu_profile_enabled() {
             tracing::info!(
@@ -318,29 +298,39 @@ impl PageScriptHost {
                     .sum::<usize>(),
             );
         }
-        for document in &inputs.documents {
-            self.style_engine.publish_screen_styles(
-                document.document,
-                feedback
-                    .documents
-                    .remove(&document.document)
-                    .unwrap_or_default(),
-            );
-        }
-        // Attach the verified inputs after the geometry update retires the previous validity.
-        self.dom_host().track_layout_changes(
-            self.document_layout_state
-                .borrow()
-                .has_reusable_layout()
-                .then(|| self.document_handle()),
-        );
-        #[cfg(test)]
+        crate::observer_runtime::did_publish_realtime_resize_observer_layout(self, |document| {
+            feedback.documents.contains_key(&document)
+        });
         {
-            *state.working_set_metrics.borrow_mut() = feedback.working_set_metrics;
+            let layout = self.document_layout_state.borrow();
+            let main = self.document_handle();
+            let main_was_solved = feedback.documents.contains_key(&main);
+            #[cfg(test)]
+            {
+                *_state.last_solved_documents.borrow_mut() =
+                    feedback.documents.keys().copied().collect();
+                let mut metrics = _state.working_set_metrics.borrow_mut();
+                metrics.retain(|document, _| {
+                    !feedback.documents.contains_key(document)
+                        && layout.latest_layout.member(*document).is_some()
+                });
+                metrics.extend(feedback.working_set_metrics);
+            }
+            for (document, coverage) in feedback.documents {
+                self.style_engine.publish_screen_styles(document, coverage);
+            }
+            let retain_main = layout.has_reusable_layout();
+            // A child publication may refresh the main tree's scroll
+            // projection while its retained world still has pending changes.
+            if main_was_solved || !retain_main {
+                self.dom_host()
+                    .track_layout_changes(retain_main.then_some(main));
+            }
         }
-        *state.published.borrow_mut() = Some(inputs);
-        state.scroll_projection_dirty.set(false);
-        crate::observer_runtime::did_publish_realtime_resize_observer_layout(self);
+    }
+
+    fn did_complete_screen_layout(&self, state: &RealtimeLayoutState) {
+        state.has_complete_publication.set(true);
         self.did_publish_realtime_font_layout();
     }
 
@@ -364,19 +354,22 @@ impl PageScriptHost {
                 .screen_paint_consumers
                 .attach(session, &self.document_layout_state);
         } else {
-            let full_paint = {
+            let (full_paint, has_frames) = {
                 let layout = self.document_layout_state.borrow();
-                let Some((_, retained)) = layout.retained_screen_paint(document) else {
+                let Some((tree, retained)) = layout.retained_screen_paint(document) else {
                     return Ok(None);
                 };
-                retained.has_full_paint()
+                (
+                    retained.has_full_paint(),
+                    tree.embedded_frames().next().is_some(),
+                )
             };
             if full_paint && !state.has_screen_paint_consumers() {
                 return Ok(None);
             }
-            // A dirty one-shot capture can compute and paint together. A clean
-            // publication only needs to resolve any pending scroll offsets.
-            if !full_paint && !self.realtime_screen_layout_is_current() {
+            // A dirty one-shot capture with one Document can compute and paint
+            // together. Embedded Documents can update and paint independently.
+            if !has_frames && !full_paint && !self.realtime_main_layout_is_current() {
                 return Ok(None);
             }
         }
@@ -391,145 +384,189 @@ impl PageScriptHost {
             if session.is_some() && !retained.has_full_paint() {
                 return Ok(None);
             }
-            let images = self.css_image_paint_snapshot();
-            let css_image = |root, url: &str| {
-                self.layout_document_for_source(root)
-                    .map_or_else(moli_layout::LayoutCssImageState::default, |document| {
-                        images.image(document, url)
-                    })
-            };
-            let replaced_image =
-                |source, kind| crate::layout_renderer::native_replaced_image(self, source, kind);
-            let inline_svg =
-                |root,
-                 viewport,
-                 node,
-                 style: &moli_layout::ResolvedLayoutStyle,
-                 size,
-                 _input: Option<&moli_layout::InlineSvgInput<DomHandle>>| {
-                    let collect_geometry = tree
-                        .tree_for_root(root)
-                        .is_some_and(|member| member.pending_svg_viewport(node).is_some());
-                    let decoded = crate::layout_renderer::prepare_svg_paint(
-                        self,
-                        root,
-                        viewport,
-                        node,
-                        style,
-                        size,
-                        collect_geometry,
-                    );
-                    let (image, objects) = decoded.map_or_else(
-                        || (None, Vec::new()),
-                        |(image, objects)| (Some(image), objects),
-                    );
-                    if collect_geometry {
-                        paint_geometry
-                            .borrow_mut()
-                            .entry(root)
-                            .or_default()
-                            .push((node, objects));
-                    }
-                    image
-                };
-            retained.paint(
+            self.paint_retained_document(
+                &layout.latest_layout,
+                retained,
                 tree,
                 capture,
                 None,
-                &css_image,
-                &replaced_image,
-                &inline_svg,
-            )?
+                &self.css_image_paint_snapshot(),
+                &paint_geometry,
+            )
+        };
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(LayoutError::PaintProjectionNotRequested) => return Ok(None),
+            Err(error) => return Err(error),
         };
         let geometry = paint_geometry.into_inner();
         if !geometry.is_empty() {
             let mut layout = self.document_layout_state.borrow_mut();
             for (root, scenes) in geometry {
-                layout.append_svg_geometry(root, scenes)?;
+                if let Some(document) = self.layout_document_for_source(root) {
+                    layout.append_svg_geometry(document, root, scenes)?;
+                }
             }
         }
         Ok(Some(snapshot))
     }
 
+    #[cfg(feature = "devtools")]
+    fn paint_retained_document(
+        &self,
+        layouts: &LatestLayoutTreeCache,
+        retained: &RetainedLayoutWorld<DomHandle>,
+        tree: &FrozenLayoutTree<DomHandle>,
+        capture: PaintCaptureRequest,
+        cull_rect: Option<LayoutRect>,
+        images: &crate::native_bridge::CssImagePaintSnapshot,
+        paint_geometry: &RefCell<HashMap<DomHandle, crate::layout_renderer::SvgGeometry>>,
+    ) -> Result<PaintSnapshot, LayoutError> {
+        let css_image = |root, url: &str| {
+            self.layout_document_for_source(root)
+                .map_or_else(moli_layout::LayoutCssImageState::default, |document| {
+                    images.image(document, url)
+                })
+        };
+        let replaced_image =
+            |source, kind| crate::layout_renderer::native_replaced_image(self, source, kind);
+        let inline_svg =
+            |root,
+             viewport,
+             node,
+             style: &moli_layout::ResolvedLayoutStyle,
+             size,
+             _input: Option<&moli_layout::InlineSvgInput<DomHandle>>| {
+                let collect_geometry = tree.pending_svg_viewport(node).is_some();
+                let (image, objects) = crate::layout_renderer::prepare_svg_paint(
+                    self,
+                    root,
+                    viewport,
+                    node,
+                    style,
+                    size,
+                    collect_geometry,
+                )
+                .map_or_else(
+                    || (None, Vec::new()),
+                    |(image, objects)| (Some(image), objects),
+                );
+                if collect_geometry {
+                    paint_geometry
+                        .borrow_mut()
+                        .entry(root)
+                        .or_default()
+                        .push((node, objects));
+                }
+                image
+            };
+        retained.paint(
+            tree,
+            capture,
+            cull_rect,
+            &css_image,
+            &replaced_image,
+            &inline_svg,
+            &mut |frame, capture, cull_rect| {
+                let Some(document) = self.child_browsing_context_document_handle(frame.source)
+                else {
+                    return Ok(None);
+                };
+                let Some(root) = self
+                    .dom_host()
+                    .dom()
+                    .document_element_handle_for_document(document)
+                else {
+                    return Ok(None);
+                };
+                let placement = || {
+                    let owner = self.current_child_document_task_owner(frame.source)?;
+                    let child = layouts.member(document)?;
+                    (child.owner == Some(owner)
+                        && child.frame == Some(frame.source)
+                        && child.tree.source_root() == root
+                        && child.tree.viewport == frame.viewport)
+                        .then_some((child.work.as_deref()?, child.tree.as_ref()))
+                };
+                let (work, child_tree) =
+                    placement().ok_or(LayoutError::PaintProjectionNotRequested)?;
+                self.paint_retained_document(
+                    layouts,
+                    work,
+                    child_tree,
+                    capture,
+                    cull_rect,
+                    images,
+                    paint_geometry,
+                )
+                .map(Some)
+            },
+        )
+    }
+
     /// Drop computation data without changing geometry or scheduling.
     fn clear_realtime_layout_working_sets(&self) {
         if let Some(_state) = &self.realtime_layout_state {
-            drop(
-                self.document_layout_state
-                    .borrow_mut()
-                    .take_retained_layout(),
-            );
+            self.document_layout_state
+                .borrow_mut()
+                .latest_layout
+                .clear_work();
+            self.dom_host().track_layout_changes(None);
             #[cfg(test)]
             _state.working_set_metrics.borrow_mut().clear();
         }
     }
 
-    pub(super) fn retire_realtime_layout_working_set_owner(
+    pub(super) fn retire_document_layout_publication(
         &self,
-        owner: super::WindowDocumentOwner,
-    ) {
-        let Some(state) = &self.realtime_layout_state else {
-            return;
-        };
-        let published = state.published.borrow();
-        let Some(previous) = published.as_ref().and_then(|published| {
-            published
-                .documents
-                .iter()
-                .find(|input| input.target.is_some_and(|target| target.owner() == owner))
-        }) else {
-            return;
-        };
-        if let Some(OwnerDispatchScope::Child(frame)) =
-            previous.target.map(|target| target.dispatch_scope())
-        {
-            self.document_layout_state
-                .borrow_mut()
-                .retire_embedded_layout(frame);
-            #[cfg(test)]
-            state
-                .working_set_metrics
-                .borrow_mut()
-                .retain(|&document, _| {
-                    document != previous.document
-                        && !self
-                            .child_browsing_context_host_is_ancestor_of_document(frame, document)
-                });
-        } else {
-            self.clear_realtime_layout_working_sets();
-        }
-    }
-
-    pub(crate) fn screen_frame_layout_owner_matches(
-        &self,
-        frame: DomHandle,
         document: DomHandle,
-        root: DomHandle,
-    ) -> bool {
-        let Some(state) = &self.realtime_layout_state else {
-            return false;
-        };
-        let target = self.current_window_document_task_target_for_dispatch_scope(
-            OwnerDispatchScope::Child(frame),
-        );
-        target.is_some()
-            && state.published.borrow().as_ref().is_some_and(|published| {
-                published.documents.iter().any(|input| {
-                    input.document == document && input.root == Some(root) && input.target == target
-                })
-            })
+        owner: crate::frame_owner_model::FrameDocumentTaskOwner,
+    ) {
+        let mut layout = self.document_layout_state.borrow_mut();
+        let is_main = document == self.document_handle();
+        let retires_main = is_main
+            && layout
+                .latest_layout
+                .main()
+                .is_some_and(|member| member.owner == Some(owner));
+        layout.latest_layout.retire_owner(document, owner);
+        if is_main && !layout.has_reusable_layout() {
+            self.dom_host().track_layout_changes(None);
+        }
+        if let Some(state) = &self.realtime_layout_state {
+            if retires_main {
+                state.clear_publication();
+            } else {
+                state.dirty_scroll_documents.borrow_mut().remove(&document);
+                #[cfg(test)]
+                state.working_set_metrics.borrow_mut().remove(&document);
+            }
+        }
     }
 
     /// Called at native source commits, before any callback can observe them.
     /// Legacy modes do not allocate state, advance revisions, or enqueue work.
     pub(crate) fn note_realtime_layout_input_change(&self) {
         self.dom_host().track_layout_changes(None);
-        self.note_realtime_tracked_input_change();
-    }
-
-    pub(super) fn note_realtime_tracked_input_change(&self) {
         if let Some(state) = &self.realtime_layout_state {
             state.invalidate();
+            self.request_realtime_rendering_opportunity();
+        }
+    }
+
+    pub(super) fn note_realtime_document_layout_input_change(&self, document: DomHandle) {
+        if self.realtime_layout_state.is_some()
+            && (document == self.document_handle()
+                || self
+                    .child_browsing_context_host_for_document_handle(document)
+                    .is_some())
+        {
+            if document == self.document_handle() {
+                self.dom_host().track_layout_changes(None);
+            }
+            self.document_layout_state
+                .borrow_mut()
+                .invalidate_document_resources(document, self.document_handle());
             self.request_realtime_rendering_opportunity();
         }
     }
@@ -550,8 +587,10 @@ impl PageScriptHost {
         if let Some(state) = &self.realtime_layout_state {
             if let Some(target) = target {
                 self.dom_host().note_tracked_scroll_target(target);
+                if let Some(document) = self.layout_document_for_source(target) {
+                    state.dirty_scroll_documents.borrow_mut().insert(document);
+                }
             }
-            state.scroll_projection_dirty.set(true);
             self.invalidate_layout_projection();
             self.request_realtime_rendering_opportunity();
         }
@@ -598,276 +637,27 @@ impl PageScriptHost {
         }
     }
 
-    fn screen_layout_inputs(
+    pub(crate) fn ensure_observable_document_layout(
         &self,
-        state: &RealtimeLayoutState,
-    ) -> Result<ScreenLayoutInputs, LayoutError> {
-        let non_dom = state.non_dom_revision.get().ok_or_else(|| {
-            LayoutError::source_contract("screen layout", "source revision exhausted")
-        })?;
-        let document_input = |document, dispatch_scope| DocumentLayoutInputs {
-            document,
-            root: self
-                .dom_host()
-                .dom()
-                .document_element_handle_for_document(document),
-            target: self.current_window_document_task_target_for_dispatch_scope(dispatch_scope),
-            dom_revision: self.dom_host().document_layout_version(document),
-            stylesheet_sources: self
-                .style_engine
-                .source_set_generation_for_document(document),
-        };
-        let document = self.document_handle();
-        let mut documents = vec![document_input(document, OwnerDispatchScope::Top)];
-        documents.extend(
-            self.child_browsing_context_handles_in_document_order()
-                .into_iter()
-                .filter(|frame| self.child_browsing_context_host_is_active(*frame))
-                .filter_map(|frame| {
-                    self.child_browsing_context_document_handle(frame)
-                        .map(|document| document_input(document, OwnerDispatchScope::Child(frame)))
-                }),
-        );
-        Ok(ScreenLayoutInputs {
-            non_dom,
-            viewport: self.layout_viewport_for_document(document),
-            environment: StyloStyleEnvironment::from_emulated_media(self.emulated_media()),
-            scrollbars_hidden: self.scrollbars_hidden,
-            documents,
-        })
-    }
-
-    pub(super) fn ensure_current_screen_layout(
-        &self,
-        reason: LayoutFlushReason,
+        document: DomHandle,
     ) -> Result<(), LayoutError> {
-        if self.layout_pass_active.get() {
-            return Err(LayoutError::ReentrantLayoutPass);
+        if self.layout_policy.is_realtime() {
+            self.ensure_document_screen_layout(document, LayoutFlushReason::SynchronousGeometry)
+        } else {
+            self.ensure_observable_layout()
         }
-        let state = self
-            .realtime_layout_state
-            .as_ref()
-            .expect("Realtime policy installs its document state");
-        let inputs = self.screen_layout_inputs(state)?;
-        let document = self.document_handle();
-        let resolve_style_changes = self.has_screen_style_invalidations(&inputs);
-        if resolve_style_changes {
-            self.prepare_current_screen_styles(&inputs);
-        }
-        let inline_style_update = resolve_style_changes
-            && self.published_layout_matches_inline_style_update(state, &inputs);
-        if (self.screen_layout_matches_inputs(state, &inputs) || inline_style_update)
-            && (!resolve_style_changes || self.screen_styles_allow_layout_reuse(&inputs))
-            && (inputs.documents[0].root.is_none()
-                || !state.scroll_projection_dirty.get()
-                || self.refresh_published_scroll_projection()?
-                    != ScrollProjectionRefresh::Unavailable)
-        {
-            if resolve_style_changes {
-                self.document_layout_state
-                    .borrow_mut()
-                    .clear_inline_svg_content();
-                for document in &inputs.documents {
-                    self.style_engine
-                        .consume_screen_style_work(document.document);
-                }
-            }
-            if inline_style_update {
-                *state.published.borrow_mut() = Some(inputs);
-                self.dom_host().track_layout_changes(Some(document));
-            }
-            state.scroll_projection_dirty.set(false);
-            return Ok(());
-        }
-
-        // Native invalidation/geometry only: no input dispatch, callbacks,
-        // network admission, or nested event-loop checkpoint at this boundary.
-        if !resolve_style_changes {
-            self.prepare_current_screen_styles(&inputs);
-        }
-        let request = LayoutPassRequest::new(inputs.viewport, reason);
-        let publication = self.prepare_current_screen_publication(state, document, inputs);
-        let request = publication.layout_request(request);
-        let Some((pass, feedback)) = self.build_layout_pass_for_document_in_environment(
-            document,
-            request,
-            None,
-            crate::layout_renderer::LayoutInputRetention::Realtime,
-        )?
-        else {
-            let LayoutPublication::CurrentScreen {
-                inputs,
-                source_dom_version,
-                ..
-            } = publication.0
-            else {
-                unreachable!("prepared a current screen publication")
-            };
-            if self.dom_host().dom_version() != source_dom_version
-                || self.screen_layout_inputs(state)? != inputs
-            {
-                return Err(LayoutError::source_contract(
-                    "screen layout",
-                    "source inputs or Document owners changed during layout",
-                ));
-            }
-            // Publish an empty result and retire the previous geometry.
-            self.clear_layout_rect_cache();
-            self.document_layout_state
-                .borrow_mut()
-                .clear_latest_layout();
-            state.clear_publication();
-            self.did_publish_screen_layout(state, inputs, ScreenLayoutFeedback::default());
-            return Ok(());
-        };
-        self.finish_layout_publication(publication, pass, feedback)
     }
 
     pub(crate) fn has_published_realtime_screen_layout(&self) -> bool {
-        self.realtime_layout_state
-            .as_ref()
-            .is_some_and(|state| state.published.borrow().is_some())
-    }
-
-    pub(crate) fn realtime_screen_layout_is_current(&self) -> bool {
-        let Some(state) = &self.realtime_layout_state else {
-            return false;
-        };
-        if !state
-            .published
-            .borrow()
-            .as_ref()
-            .is_some_and(|published| Some(published.non_dom) == state.non_dom_revision.get())
-        {
-            return false;
-        }
-        self.screen_layout_inputs(state).is_ok_and(|inputs| {
-            self.screen_layout_matches_inputs(state, &inputs)
-                && !self.has_screen_style_invalidations(&inputs)
-        })
-    }
-
-    fn screen_layout_matches_inputs(
-        &self,
-        state: &RealtimeLayoutState,
-        inputs: &ScreenLayoutInputs,
-    ) -> bool {
-        inputs.permits_reuse()
-            && state.published.borrow().as_ref() == Some(inputs)
-            && (inputs.documents[0].root.is_none()
+        self.realtime_layout_state.as_ref().is_some_and(|state| {
+            state.has_complete_publication.get()
                 || self
                     .document_layout_state
                     .borrow()
-                    .latest_layout(self.document_handle())
-                    .is_some())
-    }
-
-    fn published_layout_matches_inline_style_update(
-        &self,
-        state: &RealtimeLayoutState,
-        inputs: &ScreenLayoutInputs,
-    ) -> bool {
-        let document = self.document_handle();
-        if inputs.documents.len() != 1
-            || !inputs.permits_reuse()
-            || !self
-                .dom_host()
-                .tracked_layout_changes_are_inline_style_only(document)
-            || !self.document_layout_state.borrow().has_reusable_layout()
-        {
-            return false;
-        }
-        let published = state.published.borrow();
-        let Some(published) = published
-            .as_ref()
-            .filter(|previous| previous.documents.len() == 1)
-        else {
-            return false;
-        };
-        let previous_document = &published.documents[0];
-        let current = &inputs.documents[0];
-        published.viewport == inputs.viewport
-            && published.environment == inputs.environment
-            && published.scrollbars_hidden == inputs.scrollbars_hidden
-            && previous_document.document == current.document
-            && previous_document.target == current.target
-            && previous_document.root == current.root
-            && previous_document.stylesheet_sources == current.stylesheet_sources
-    }
-
-    fn has_screen_style_invalidations(&self, inputs: &ScreenLayoutInputs) -> bool {
-        inputs.documents.iter().any(|document| {
-            self.style_engine
-                .has_screen_style_invalidation(document.document)
+                    .latest_layout
+                    .main()
+                    .is_some()
         })
-    }
-
-    fn screen_styles_allow_layout_reuse(&self, inputs: &ScreenLayoutInputs) -> bool {
-        let supported_damage = if inputs.documents.len() == 1
-            && self.document_layout_state.borrow().has_reusable_layout()
-        {
-            ServoRestyleDamage::RECALCULATE_OVERFLOW
-        } else {
-            ServoRestyleDamage::empty()
-        };
-        if !inputs.documents.iter().all(|document| {
-            let Some(restyles) = self.style_engine.screen_restyle_targets(
-                self.dom_host(),
-                document.document,
-                supported_damage,
-            ) else {
-                return false;
-            };
-            restyles.targets.is_empty()
-                || screen_targets_allow_layout_reuse(
-                    self,
-                    document.document,
-                    restyles.targets,
-                    restyles.after,
-                    supported_damage,
-                )
-        }) {
-            return false;
-        }
-        if supported_damage.is_empty() {
-            return true;
-        }
-
-        let document = self.document_handle();
-        let Some(updates) = self
-            .style_engine
-            .screen_projection_style_updates(document, supported_damage)
-        else {
-            return false;
-        };
-        if updates.styles.is_empty() {
-            return true;
-        }
-        if ServoRestyleDamage::REPAINT.contains(updates.damage) {
-            return self
-                .document_layout_state
-                .borrow_mut()
-                .update_repaint_styles(updates.styles);
-        }
-
-        let reprojected = self
-            .document_layout_state
-            .borrow_mut()
-            .update_screen_style_projection(document, updates.styles, |source| {
-                crate::layout_renderer::native_scroll_offset(self.dom_host(), source)
-            });
-        if reprojected {
-            self.clear_layout_rect_cache();
-        }
-        reprojected
-    }
-
-    fn prepare_current_screen_styles(&self, inputs: &ScreenLayoutInputs) {
-        for document in &inputs.documents {
-            self.drain_pending_style_invalidations_for_computed_style_read_for_document(
-                document.document,
-            );
-        }
     }
 }
 

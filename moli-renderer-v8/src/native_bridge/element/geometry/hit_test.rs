@@ -1,10 +1,7 @@
 use moli_layout::{
-    FrozenLayoutTree, LayoutControlSurfaceHit, LayoutError, LayoutHit, LayoutPaintedSurfaceHit,
-    LayoutPoint, LayoutTransform2D,
+    FramePlacement, FrozenLayoutTree, LayoutError, LayoutHit, LayoutPaintedSurfaceHit, LayoutPoint,
+    LayoutScrollbarHit, LayoutTransform2D,
 };
-
-#[cfg(test)]
-use moli_layout::LayoutScrollbarHit;
 
 use super::mock::{MockHitTestOptions, mock_hit_test_handle};
 use super::provider::{is_live_hit_source, live_interaction_target};
@@ -15,7 +12,7 @@ const CHILD_FRAME_DEPTH_LIMIT: usize = 16;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct InputSurfaceHit {
     pub(crate) target: Option<DomHandle>,
-    pub(crate) control: Option<LayoutControlSurfaceHit<DomHandle>>,
+    pub(crate) control: Option<LayoutScrollbarHit<DomHandle>>,
     /// The painted source before mapping it to an element for DOM events.
     #[cfg(feature = "molio")]
     pub(crate) painted_source: Option<PaintedInputSource>,
@@ -113,13 +110,10 @@ pub(crate) fn observable_scrollbar_hit_test(
         InputHitTestPolicy::INTERACTIVE,
         InputHitTestMode::Mouse,
     )
-    .map(|hit| match hit.control {
-        Some(LayoutControlSurfaceHit::Scrollbar(scrollbar)) => Some(scrollbar),
-        Some(LayoutControlSurfaceHit::ScrollbarCorner(_)) | None => None,
-    })
+    .map(|hit| hit.control)
 }
 
-/// Coordinate input shares the public geometry policy and recursive snapshot.
+/// Coordinate input walks the same published local geometry as DOM queries.
 /// Realtime refreshes stale inputs; Lazy only initializes a cold page.
 pub(crate) fn input_surface_hit_test(
     runtime: &PageScriptHost,
@@ -185,25 +179,13 @@ fn input_surface_hit_test_in_tree(
         for surface in tree.painted_surface_hits(point, policy.ignore_pointer_events_none) {
             match surface {
                 LayoutPaintedSurfaceHit::Control(mut control) => {
-                    let source = match &control {
-                        LayoutControlSurfaceHit::Scrollbar(hit) => hit.source,
-                        LayoutControlSurfaceHit::ScrollbarCorner(hit) => hit.source,
-                    };
                     // Viewport scrollbars remain interactive when the document root is inert.
-                    let is_viewport_control = source == tree.source_root();
-                    if !is_live_hit_source(runtime, source, is_viewport_control) {
+                    let is_viewport_control = control.source == tree.source_root();
+                    if !is_live_hit_source(runtime, control.source, is_viewport_control) {
                         continue;
                     }
-                    match &mut control {
-                        LayoutControlSurfaceHit::Scrollbar(hit) => {
-                            hit.viewport_to_local =
-                                hit.viewport_to_local.concatenate(root_to_frame);
-                        }
-                        LayoutControlSurfaceHit::ScrollbarCorner(hit) => {
-                            hit.viewport_to_local =
-                                hit.viewport_to_local.concatenate(root_to_frame);
-                        }
-                    }
+                    control.viewport_to_local =
+                        control.viewport_to_local.concatenate(root_to_frame);
                     return Ok(InputSurfaceHit {
                         target: None,
                         control: Some(control),
@@ -256,7 +238,10 @@ fn input_surface_hit_test_in_tree(
     let Some(child_document) = runtime.child_browsing_context_document_handle(target) else {
         return Ok(target_hit);
     };
-    let Some(frame_to_child) = layout_hit.embedded_viewport_hit_transform() else {
+    let Some(frame_to_child) = tree
+        .frame_placement_for_hit(target, layout_hit)
+        .and_then(FramePlacement::parent_to_child)
+    else {
         return Ok(target_hit);
     };
     let child_root = runtime
@@ -268,21 +253,19 @@ fn input_surface_hit_test_in_tree(
         // layout root. Keep the hit on the frame until it has contents.
         return Ok(target_hit);
     }
-    let child_tree = tree
-        .embedded_frame_tree(target)
-        .ok_or(LayoutError::NoLayoutSnapshot)?;
-    if child_root != Some(child_tree.source_root()) {
-        return Err(LayoutError::NoLayoutSnapshot);
-    }
-    let child_hit = input_surface_hit_test_in_tree(
-        runtime,
-        child_tree,
-        frame_to_child.map_point(point),
-        frame_to_child.concatenate(root_to_frame),
-        policy,
-        mode,
-        depth + 1,
-    )?;
+    let child_hit = runtime
+        .with_latest_layout_tree_for_document(child_document, |child_tree| {
+            input_surface_hit_test_in_tree(
+                runtime,
+                child_tree,
+                frame_to_child.map_point(point),
+                frame_to_child.concatenate(root_to_frame),
+                policy,
+                mode,
+                depth + 1,
+            )
+        })
+        .ok_or(LayoutError::NoLayoutSnapshot)??;
     if child_hit.target.is_some() || child_hit.control.is_some() {
         Ok(child_hit)
     } else {

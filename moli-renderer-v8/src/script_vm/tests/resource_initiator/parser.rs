@@ -31,13 +31,13 @@ fn parser_resource_timing_uses_document_source_only_for_fresh_same_origin_respon
             "void 0".to_owned(),
         );
         response.cache_state = cache;
-        vm.record_script_subresource_network_result_with_initiator(
+        vm.record_script_resource_timing_with_initiator(
             document.clone(),
             resource,
             initiator,
             &Ok(response),
         );
-        assert_eq!(vm.eval("JSON.stringify(performance.getEntriesByType('resource').map(e => [e.initiatorUrl,e.toJSON().initiatorUrl]))").unwrap(),
-            serde_json::json!([[expected,expected]]).to_string(), "{initiator:?}, {cache:?}");
+        assert_eq!(vm.eval("JSON.stringify(performance.getEntriesByType('resource').map(e => [e.initiatorUrl,Object.hasOwn(e.toJSON(), 'initiatorUrl')]))").unwrap(),
+            serde_json::json!([[expected,false]]).to_string(), "{initiator:?}, {cache:?}");
     }
 }

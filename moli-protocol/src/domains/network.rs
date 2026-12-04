@@ -100,12 +100,13 @@ pub(crate) use main_document_progress::{
     MaterializedDownloadDocumentProgress, MaterializedFailedDocumentProgress,
     MaterializedLoadedDocumentProgress, MaterializedNavigationLoadOutcome,
     StreamingMainDocumentCapture, emit_child_document_navigation_network_background_events,
+    emit_completed_fetch_navigation_hop_background_events,
     emit_fetch_navigation_initial_request_for_pause_background_events,
-    failed_navigation_progress_gate, materialize_loaded_navigation_progress,
+    emit_fetch_navigation_redirect_request_background_events, failed_navigation_progress_gate,
+    fetch_navigation_network_progress, materialize_loaded_navigation_progress,
     materialize_navigation_failure_preserving_committed_document,
     materialize_navigation_load_result, record_completed_main_document_response_body,
     record_failed_main_document_response_body, record_main_document_request_body,
-    response_stage_main_document_navigation_network_progress,
     start_observed_main_document_navigation_progress_background_events,
 };
 pub(crate) use output::{

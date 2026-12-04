@@ -12,8 +12,8 @@ pub(super) use constructors::{
 };
 pub(in crate::context_bootstrap) use delivery::schedule_message_port_delivery;
 pub(crate) use delivery::{
-    MessagePortDeliveryRunResult, dispatch_message_port_events_for_port_collecting_errors,
-    dispatch_one_authorized_message_port_event,
+    MessagePortDeliveryRunResult, dispatch_one_authorized_message_port_event,
+    dispatch_one_message_port_event_for_port,
 };
 pub(super) use methods::{
     message_port_close_callback, message_port_post_message_callback, message_port_start_callback,
@@ -34,5 +34,5 @@ pub(in crate::context_bootstrap) use state::{
 pub(in crate::context_bootstrap::message_ports) use state::{
     message_port_is_closed, message_port_is_started, new_detached_message_port_object,
     new_message_port_object, retire_message_port_if_owner_is_stale, set_message_port_peer,
-    set_message_port_started,
+    start_message_port,
 };

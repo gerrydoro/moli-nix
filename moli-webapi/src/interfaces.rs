@@ -118,6 +118,10 @@ interfaces! {
     WebTransportError: DOMException;
     AbortController;
     AbortSignal: EventTarget;
+    Scheduler;
+    TaskController: AbortController;
+    TaskSignal: AbortSignal;
+    TaskPriorityChangeEvent: Event;
     AbstractRange;
     AnalyserNode: AudioNode;
     Animation: EventTarget;
@@ -180,6 +184,7 @@ interfaces! {
     CSSLayerStatementRule: CSSRule;
     CSSMarginRule: CSSRule;
     CSSMediaRule: CSSConditionRule;
+    CSSCustomMediaRule: CSSRule;
     CSSNamespaceRule: CSSRule;
     CSSNestedDeclarations: CSSRule;
     CSSNumericValue: CSSStyleValue;

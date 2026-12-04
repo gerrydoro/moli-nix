@@ -108,11 +108,7 @@ impl ControlledFetchStream {
                 Box::new(
                     SubresourceResponseStarted::new(
                         handle,
-                        head.redirect_chain
-                            .clone()
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
+                        head.redirect_chain.clone(),
                         head.final_url.clone(),
                         head.status,
                         head.headers.clone(),
@@ -239,9 +235,7 @@ impl super::ControlledResourceLoad {
         // Network/CDP correlation follows redirects; Resource Timing names
         // the original request, including when interception rewrites its URL.
         let request_url = Arc::new(self.info.url.clone());
-        let super::ResourceResponsePolicy::Fetch(policy) = self.response_policy else {
-            panic!("Worker fetch requires Fetch response policy");
-        };
+        let policy = self.policy_context;
         let request_origin = self
             .request
             .browser_origin()
@@ -278,7 +272,7 @@ impl super::ControlledResourceLoad {
             Err(error) => (Err(error), None),
         };
         let mut blocked_opaque = false;
-        if self.response_filter.is_none()
+        if self.response_source.filter().is_none()
             && let Ok(delivered) = &result
         {
             match super::super::validate_fetch_response_security_policy_with_body_classified(
@@ -297,7 +291,7 @@ impl super::ControlledResourceLoad {
                 Err(error) => result = Err(error.into_message()),
             }
         }
-        let mut record = super::result::XhrLoadResult::new(self.info.clone(), result, headers);
+        let mut record = super::result::ResourceLoadResult::new(self.info.clone(), result, headers);
         if let Err(error) = &record.result {
             record.network_record = failure_record(&self.info, network_error(error));
         } else if blocked_opaque {
@@ -310,7 +304,7 @@ impl super::ControlledResourceLoad {
         self.publish_completed();
         // A manual response remains an opaque redirect even if interception
         // removed Location. Select the delivery once before creating metadata.
-        let delivery = self.response_filter.take().or_else(|| {
+        let delivery = self.response_source.take_filter().or_else(|| {
             (self.request.redirect_mode() == moli_fetch::RequestRedirectMode::Manual
                 && record
                     .result

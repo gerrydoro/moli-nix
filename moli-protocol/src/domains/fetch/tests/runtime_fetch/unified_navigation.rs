@@ -1,4 +1,677 @@
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fulfilled_main_navigation_redirect_pauses_destination_before_transport() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let observed_hits = hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/destination",
+                get(move || async move {
+                    observed_hits.fetch_add(1, Ordering::SeqCst);
+                    "unexpected origin response"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let start = format!("http://{addr}/redirect");
+    let destination = format!("http://{addr}/destination");
+    for (location, offline) in [("/destination", false), (destination.as_str(), true)] {
+        let mut ctx = TestContext::new();
+        let first = pause_main_fetch_navigation(&mut ctx, &start).await;
+        if offline {
+            ctx.process_async(json!({
+                "id": 7, "method": "Network.emulateNetworkConditions", "sessionId": "SID-1",
+                "params": {
+                    "offline": true, "latency": 0,
+                    "downloadThroughput": -1, "uploadThroughput": -1,
+                },
+            }))
+            .await;
+            ctx.expect_result(7, json!({}), Some("SID-1"));
+        }
+        ctx.process_async(
+            json!({"id": 4, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+                "params": {"requestId": first["params"]["requestId"], "responseCode": 302,
+                    "responseHeaders": [
+                        {"name": "Location", "value": location},
+                        {"name": "Set-Cookie", "value": "hop=destination; Path=/destination; HttpOnly"}
+                    ]},
+            }),
+        )
+        .await;
+        ctx.expect_result(4, json!({}), Some("SID-1"));
+        let paused = wait_for_main_redirect_pause(&mut ctx, &destination).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(paused["params"]["resourceType"], "Document");
+        assert_eq!(
+            paused["params"]["request"]["headers"]["Cookie"],
+            "hop=destination"
+        );
+        assert_eq!(
+            paused["params"]["redirectedRequestId"],
+            first["params"]["requestId"]
+        );
+        assert_eq!(paused["params"]["networkId"], first["params"]["networkId"]);
+        let request =
+            network_request_announced_before_fetch_pause_for_destination(&ctx, &destination);
+        assert_eq!(
+            request["params"]["requestId"],
+            paused["params"]["networkId"]
+        );
+        assert_eq!(request["params"]["redirectResponse"]["status"], 302);
+        assert_eq!(request["params"]["redirectResponse"]["url"], start);
+        assert_eq!(request["params"]["initiator"]["type"], "script");
+        assert!(
+            request["params"]["request"]["headers"]
+                .get("Cookie")
+                .is_none()
+        );
+        assert!(request["params"].get("cookieAccessReport").is_none());
+        ctx.process_async(
+            json!({"id": 5, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+                "params": {"requestId": paused["params"]["requestId"], "responseCode": 200,
+                    "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                    "body": STANDARD.encode("<!doctype html><title>fulfilled destination</title>")},
+            }),
+        )
+        .await;
+        ctx.expect_result(5, json!({}), Some("SID-1"));
+        wait_until_frame_stopped_loading(&mut ctx, "TID-1").await;
+        ctx.process_async(
+            json!({"id": 6, "method": "Runtime.evaluate", "sessionId": "SID-1",
+                "params": {"expression": "[location.href, document.title]", "returnByValue": true},
+            }),
+        )
+        .await;
+        assert_eq!(
+            take_response_by_id(&mut ctx, 6)["result"]["result"]["value"],
+            json!([destination, "fulfilled destination"])
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fulfilled_main_navigation_without_location_commits_response() {
+    let mut ctx = TestContext::new();
+    let url = "http://example.test/without-location";
+    let paused = pause_main_fetch_navigation(&mut ctx, url).await;
+    ctx.process_async(json!({
+        "id": 4, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": paused["params"]["requestId"],
+            "responseCode": 302,
+            "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+            "body": STANDARD.encode("<!doctype html><title>final response</title>"),
+        },
+    }))
+    .await;
+    ctx.expect_result(4, json!({}), Some("SID-1"));
+    wait_until_frame_stopped_loading(&mut ctx, "TID-1").await;
+    ctx.process_async(json!({
+        "id": 5, "method": "Runtime.evaluate", "sessionId": "SID-1",
+        "params": {"expression": "[location.href, document.title]", "returnByValue": true},
+    }))
+    .await;
+    assert_eq!(
+        take_response_by_id(&mut ctx, 5)["result"]["result"]["value"],
+        json!([url, "final response"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fulfilled_main_navigation_with_invalid_location_reports_redirect_error() {
+    let mut ctx = TestContext::new();
+    let paused = pause_main_fetch_navigation(&mut ctx, "http://example.test/invalid").await;
+    ctx.process_async(json!({
+        "id": 4, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": paused["params"]["requestId"],
+            "responseCode": 302,
+            "responseHeaders": [{"name": "Location", "value": "http://["}],
+        },
+    }))
+    .await;
+    let network_id = &paused["params"]["networkId"];
+    wait_until_scheduler_message(&mut ctx, "invalid redirect failure", |event| {
+        event["method"] == "Network.loadingFailed"
+            && event["params"]["requestId"] == *network_id
+            && event["params"]["errorText"]
+                .as_str()
+                .is_some_and(|text| text.contains("failed to resolve redirect location"))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn continued_redirect_hop_applies_request_edits_before_following_again() {
+    for with_bidi in [false, true] {
+        continue_redirect_with_request_edits(with_bidi).await;
+    }
+}
+
+async fn continue_redirect_with_request_edits(with_bidi: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/wire",
+        any(
+            move |method: Method, headers: axum::http::HeaderMap, body: bytes::Bytes| {
+                let observed = observed.clone();
+                async move {
+                    observed.send((method, headers, body)).unwrap();
+                    (StatusCode::TEMPORARY_REDIRECT, [("location", "/final")])
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut ctx = TestContext::new();
+    let start = pause_main_fetch_navigation(&mut ctx, &format!("http://{addr}/start")).await;
+    let paused_url = format!("http://{addr}/paused");
+    let wire_url = format!("http://{addr}/wire");
+    let bidi_context = AutomationContext {
+        protocol: FrontendProtocol::WebDriverBidi,
+        session_id: Some(DevToolsSessionId::from("BIDI-SID")),
+        target_id: Some(DevToolsTargetId::from("TID-1")),
+        browser_context_id: None,
+    };
+    if with_bidi {
+        ctx.execute_automation_command_through_renderer_fence_for_test(
+            AutomationCommand::AddNetworkIntercept(DevToolsAddNetworkInterceptCommand {
+                context: bidi_context.clone(),
+                intercept_id: DevToolsNetworkInterceptId::from("redirect-request"),
+                phases: vec![DevToolsNetworkInterceptPhase::BeforeRequestSent],
+                url_patterns: vec![DevToolsNetworkInterceptPattern {
+                    url_pattern: paused_url.clone(),
+                }],
+            }),
+        )
+        .await
+        .expect("add the BiDi request interceptor");
+    }
+    ctx.process_async(json!({
+        "id": 4, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": start["params"]["requestId"], "responseCode": 302,
+            "responseHeaders": [{"name": "Location", "value": "/paused"}],
+        },
+    }))
+    .await;
+    ctx.expect_result(4, json!({}), Some("SID-1"));
+    let paused = wait_for_main_redirect_pause(&mut ctx, &paused_url).await;
+    let upload = b"binary\x00\xff";
+    ctx.process_async(json!({
+        "id": 5, "method": "Fetch.continueRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": paused["params"]["requestId"], "url": wire_url,
+            "method": "POST", "postData": STANDARD.encode(upload),
+            "headers": [{"name": "x-current-hop", "value": "temporary"}],
+        },
+    }))
+    .await;
+    ctx.expect_result(5, json!({}), Some("SID-1"));
+    if with_bidi {
+        let bidi = wait_for_request_paused_on_session(
+            &mut ctx,
+            "BIDI-SID",
+            &wire_url,
+            Some("Document"),
+            "chained navigation pause",
+        )
+        .await;
+        assert_eq!(bidi["params"]["request"]["method"], "POST");
+        assert_eq!(
+            bidi["params"]["request"]["headers"]["x-current-hop"],
+            "temporary"
+        );
+        let request_id = bidi["params"]["requestId"].as_str().unwrap();
+        let result = ctx
+            .execute_automation_command_through_renderer_fence_for_test(
+                AutomationCommand::ContinueInterceptedRequest(
+                    DevToolsContinueInterceptedRequestCommand {
+                        context: bidi_context,
+                        request_id: DevToolsRequestId::from(request_id),
+                        url: None,
+                        method: None,
+                        post_data: None,
+                        headers: Some(
+                            vec![("x-current-hop".to_owned(), "persistent".to_owned())].into(),
+                        ),
+                        intercept_response: false,
+                    },
+                ),
+            )
+            .await
+            .expect("BiDi continues the edited navigation");
+        assert_eq!(result, AutomationResult::Empty);
+    }
+    let end = wait_for_main_redirect_pause(&mut ctx, &format!("http://{addr}/final")).await;
+    let (method, headers, body) = requests.try_recv().expect("overridden request on the wire");
+    assert_eq!(method, Method::POST);
+    assert_eq!(
+        headers["x-current-hop"],
+        if with_bidi { "persistent" } else { "temporary" }
+    );
+    assert_eq!(body.as_ref(), upload);
+    assert_eq!(end["params"]["request"]["method"], "POST");
+    assert_eq!(
+        end["params"]["request"]["headers"]["x-current-hop"],
+        if with_bidi {
+            json!("persistent")
+        } else {
+            Value::Null
+        },
+    );
+
+    ctx.process_async(json!({
+        "id": 6, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": end["params"]["requestId"], "responseCode": 200,
+            "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+            "body": STANDARD.encode("<!doctype html><title>done</title>"),
+        },
+    }))
+    .await;
+    ctx.expect_result(6, json!({}), Some("SID-1"));
+    wait_until_frame_stopped_loading(&mut ctx, "TID-1").await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn continued_navigation_redirect_uses_the_request_origin_cookies_and_upload_rules() {
+    tokio::task::LocalSet::new()
+        .run_until(continued_navigation_redirect_cookie_and_header_contract())
+        .await;
+}
+
+async fn continued_navigation_redirect_cookie_and_header_contract() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let post = observed.clone();
+    let router = Router::new()
+        .route(
+            "/source",
+            get(|| async { ([("content-type", "text/html")], "<title>source</title>") }),
+        )
+        .route(
+            "/post",
+            any(move |method: Method, headers: HeaderMap| async move {
+                post.send((method, headers)).unwrap();
+                (StatusCode::SEE_OTHER, [("location", "/done")])
+            }),
+        )
+        .route(
+            "/done",
+            any(move |method: Method, headers: HeaderMap| async move {
+                observed.send((method, headers)).unwrap();
+                ([("content-type", "text/html")], "<title>done</title>")
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut ctx = TestContext::new();
+    ctx.enable_background_navigation_scheduler_for_test();
+    let source_origin = format!("http://localhost:{}", addr.port());
+    let post_url = format!("http://{addr}/post");
+    with_loaded_http_document(
+        &mut ctx,
+        &format!("{source_origin}/source"),
+        "SID-1",
+        "TID-1",
+    )
+    .await;
+    enable_runtime_async(&mut ctx, "SID-1", 1).await;
+    ctx.sent.clear();
+    ctx.process_async(json!({"id": 2, "method": "Fetch.enable", "sessionId": "SID-1"}))
+        .await;
+    ctx.expect_result(2, json!({}), Some("SID-1"));
+    ctx.process_async(json!({
+        "id": 3, "method": "Runtime.evaluate", "sessionId": "SID-1",
+        "params": {"expression": "location.assign('/start')"},
+    }))
+    .await;
+    let start = wait_for_request_paused(
+        &mut ctx,
+        &format!("{source_origin}/start"),
+        "document-initiated navigation pause",
+    )
+    .await;
+    ctx.process_async(json!({
+        "id": 4, "method": "Network.setCookie", "sessionId": "SID-1",
+        "params": {"name": "session", "value": "lax", "url": post_url, "sameSite": "Lax"},
+    }))
+    .await;
+    ctx.expect_result(4, json!({"success": true}), Some("SID-1"));
+    ctx.process_and_wait_for_response_async(json!({
+        "id": 5, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": start["params"]["requestId"], "responseCode": 302,
+            "responseHeaders": [{"name": "Location", "value": post_url}],
+        },
+    }))
+    .await;
+    ctx.expect_result(5, json!({}), Some("SID-1"));
+    let paused = wait_for_main_redirect_pause(&mut ctx, &post_url).await;
+    ctx.process_and_wait_for_response_async(json!({
+        "id": 6, "method": "Fetch.continueRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": paused["params"]["requestId"], "method": "POST",
+            "postData": STANDARD.encode("payload"),
+            "headers": [
+                {"name": "Origin", "value": "http://override.test"},
+                {"name": "Content-Type", "value": "text/plain"},
+            ],
+        },
+    }))
+    .await;
+    ctx.expect_result(6, json!({}), Some("SID-1"));
+    let next = wait_for_main_redirect_pause(&mut ctx, &format!("http://{addr}/done")).await;
+    let (method, headers) = requests.try_recv().expect("cross-site POST");
+    assert_eq!(method, Method::POST);
+    assert_eq!(headers["origin"], "null");
+    assert!(!headers.contains_key("cookie"));
+    assert_eq!(headers["content-type"], "text/plain");
+
+    ctx.process_and_wait_for_response_async(json!({
+        "id": 7, "method": "Fetch.continueRequest", "sessionId": "SID-1",
+        "params": {
+            "requestId": next["params"]["requestId"],
+            "headers": [
+                {"name": "Content-Type", "value": "text/plain"},
+                {"name": "Content-Length", "value": "7"},
+                {"name": "X-Continue", "value": "yes"},
+            ],
+        },
+    }))
+    .await;
+    ctx.expect_result(7, json!({}), Some("SID-1"));
+    let final_url = format!("http://{addr}/done");
+    wait_until_scheduler_message(&mut ctx, "rewritten navigation response", |event| {
+        event["method"] == "Network.responseReceived"
+            && event["params"]["response"]["url"] == final_url
+    })
+    .await;
+    let (method, headers) = requests.try_recv().expect("rewritten GET");
+    assert_eq!(method, Method::GET);
+    assert_eq!(headers["cookie"], "session=lax");
+    assert_eq!(headers["x-continue"], "yes");
+    assert!(!headers.contains_key("content-type"));
+    assert!(!headers.contains_key("content-length"));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_navigation_redirects_emit_extra_info_even_if_destination_is_aborted() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(
+            "/redirect",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [
+                        ("location", "/destination"),
+                        ("x-wire-response", "redirect"),
+                    ],
+                )
+            }),
+        )
+        .route(
+            "/destination",
+            get(|| async {
+                (
+                    [
+                        ("content-type", "text/html"),
+                        ("x-wire-response", "destination"),
+                    ],
+                    "<!doctype html><title>real destination</title>",
+                )
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let start = format!("http://{addr}/redirect");
+    let destination = format!("http://{addr}/destination");
+
+    for (synthetic_first, abort_destination) in [(true, false), (false, false), (false, true)] {
+        let mut ctx = TestContext::new();
+        let first = pause_main_fetch_navigation(&mut ctx, &start).await;
+        let expected_wire_hop = if synthetic_first {
+            "destination"
+        } else {
+            "redirect"
+        };
+        let fulfilled_redirect = json!({
+            "id": 4, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+            "params": {
+                "requestId": first["params"]["requestId"], "responseCode": 302,
+                "responseHeaders": [{"name": "Location", "value": "/destination"}],
+            },
+        });
+        let network_hop = |id, paused: &Value| {
+            json!({
+                "id": id, "method": "Fetch.continueRequest", "sessionId": "SID-1",
+                "params": {
+                    "requestId": paused["params"]["requestId"],
+                    "headers": [{"name": "x-wire-request", "value": expected_wire_hop}],
+                },
+            })
+        };
+        ctx.process_async(if synthetic_first {
+            fulfilled_redirect
+        } else {
+            network_hop(4, &first)
+        })
+        .await;
+        ctx.expect_result(4, json!({}), Some("SID-1"));
+        let paused = wait_for_main_redirect_pause(&mut ctx, &destination).await;
+        let redirect =
+            network_request_announced_before_fetch_pause_for_destination(&ctx, &destination);
+        assert_eq!(redirect["params"]["redirectHasExtraInfo"], !synthetic_first);
+        for method in [
+            "Network.requestWillBeSentExtraInfo",
+            "Network.responseReceivedExtraInfo",
+        ] {
+            let count = ctx
+                .sent
+                .iter()
+                .take_while(|event| *event != &paused)
+                .filter(|event| {
+                    event["method"] == method
+                        && event["sessionId"] == "SID-1"
+                        && event["params"]["requestId"] == first["params"]["networkId"]
+                })
+                .count();
+            assert_eq!(
+                count,
+                usize::from(!synthetic_first),
+                "{method} before pause"
+            );
+        }
+        let fulfilled_destination = json!({
+            "id": 5, "method": "Fetch.fulfillRequest", "sessionId": "SID-1",
+            "params": {
+                "requestId": paused["params"]["requestId"], "responseCode": 200,
+                "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                "body": STANDARD.encode("<!doctype html><title>fulfilled destination</title>"),
+            },
+        });
+        ctx.process_async(if abort_destination {
+            json!({
+                "id": 5, "method": "Fetch.failRequest", "sessionId": "SID-1",
+                "params": {"requestId": paused["params"]["requestId"], "errorReason": "Aborted"},
+            })
+        } else if synthetic_first {
+            network_hop(5, &paused)
+        } else {
+            fulfilled_destination
+        })
+        .await;
+        ctx.expect_result(5, json!({}), Some("SID-1"));
+        if abort_destination {
+            ctx.expect_error(3, -32000, "Aborted");
+        } else {
+            wait_until_frame_stopped_loading(&mut ctx, "TID-1").await;
+        }
+
+        let navigation_events = |method: &str| {
+            ctx.sent
+                .iter()
+                .filter(|event| {
+                    event["method"] == method
+                        && event["sessionId"] == "SID-1"
+                        && event["params"]["requestId"] == first["params"]["networkId"]
+                })
+                .collect::<Vec<_>>()
+        };
+        let request_extras = navigation_events("Network.requestWillBeSentExtraInfo");
+        assert_eq!(request_extras.len(), 1, "{request_extras:?}");
+        assert_eq!(
+            request_extras[0]["params"]["headers"]["x-wire-request"],
+            expected_wire_hop
+        );
+        let response_extras = navigation_events("Network.responseReceivedExtraInfo");
+        assert_eq!(response_extras.len(), 1, "{response_extras:?}");
+        assert_eq!(
+            response_extras[0]["params"]["statusCode"],
+            if synthetic_first { 200 } else { 302 }
+        );
+        assert_eq!(
+            response_extras[0]["params"]["headers"]["x-wire-response"],
+            expected_wire_hop
+        );
+        let responses = navigation_events("Network.responseReceived");
+        assert_eq!(
+            responses.len(),
+            usize::from(!abort_destination),
+            "{responses:?}"
+        );
+        if let Some(response) = responses.first() {
+            assert_eq!(response["params"]["response"]["url"], destination);
+            assert_eq!(response["params"]["hasExtraInfo"], synthetic_first);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn request_stage_no_content_navigation_publishes_network_metadata_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/reset", get(|| async { StatusCode::RESET_CONTENT }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (path, status) in [("/empty", 204), ("/reset", 205)] {
+                let mut ctx = TestContext::new();
+                ctx.enable_background_navigation_scheduler_for_test();
+                let paused =
+                    pause_main_fetch_navigation(&mut ctx, &format!("http://{addr}{path}")).await;
+                let network_id = &paused["params"]["networkId"];
+                ctx.process_and_wait_for_response_async(json!({
+                    "id": 4, "method": "Fetch.continueRequest", "sessionId": "SID-1",
+                    "params": {"requestId": paused["params"]["requestId"]},
+                }))
+                .await;
+                ctx.expect_result(4, json!({}), Some("SID-1"));
+                wait_until_scheduler_message(
+                    &mut ctx,
+                    "no-content navigation completion",
+                    |event| {
+                        event["method"] == "Network.loadingFailed"
+                            && event["params"]["requestId"] == *network_id
+                    },
+                )
+                .await;
+
+                for (method, status_path) in [
+                    ("Network.requestWillBeSentExtraInfo", None),
+                    (
+                        "Network.responseReceivedExtraInfo",
+                        Some("/params/statusCode"),
+                    ),
+                    ("Network.responseReceived", Some("/params/response/status")),
+                ] {
+                    let events = ctx
+                        .sent
+                        .iter()
+                        .filter(|event| {
+                            event["method"] == method && event["params"]["requestId"] == *network_id
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(events.len(), 1, "HTTP {status}, {method}: {events:?}");
+                    if let Some(path) = status_path {
+                        assert_eq!(events[0].pointer(path), Some(&json!(status)));
+                    }
+                }
+            }
+        })
+        .await;
+    server.abort();
+}
+
+async fn pause_main_fetch_navigation(ctx: &mut TestContext, url: &str) -> Value {
+    ctx.with_fixture(|conn| {
+        conn.install_browser_context_fixture_for_test(attached_browser_context());
+    });
+    ctx.process_async(json!({"id": 1, "method": "Network.enable", "sessionId": "SID-1"}))
+        .await;
+    ctx.expect_result(1, json!({}), Some("SID-1"));
+    ctx.process_async(json!({"id": 2, "method": "Fetch.enable", "sessionId": "SID-1"}))
+        .await;
+    ctx.expect_result(2, json!({}), Some("SID-1"));
+    ctx.process_async(json!({
+        "id": 3, "method": "Page.navigate", "sessionId": "SID-1", "params": {"url": url},
+    }))
+    .await;
+    wait_for_request_paused(ctx, url, "original navigation pause").await
+}
+
+async fn wait_for_main_redirect_pause(ctx: &mut TestContext, destination: &str) -> Value {
+    let is_destination_pause = |event: &Value| {
+        event["method"] == "Fetch.requestPaused" && event["params"]["request"]["url"] == destination
+    };
+    wait_until_scheduler_message(ctx, "redirect destination pause", |event| {
+        is_destination_pause(event) || event["method"] == "Page.frameStoppedLoading"
+    })
+    .await;
+    ctx.sent
+        .iter()
+        .find(|event| is_destination_pause(event))
+        .cloned()
+        .unwrap_or_else(|| panic!("navigation completed without pausing redirect to {destination}"))
+}
+
+fn network_request_announced_before_fetch_pause_for_destination<'a>(
+    ctx: &'a TestContext,
+    destination: &str,
+) -> &'a Value {
+    ctx.sent
+        .iter()
+        .take_while(|event| {
+            event["method"] != "Fetch.requestPaused"
+                || event["params"]["request"]["url"] != destination
+        })
+        .find(|event| {
+            event["method"] == "Network.requestWillBeSent"
+                && event["params"]["request"]["url"] == destination
+        })
+        .expect("destination Network request before its Fetch pause")
+}
 
 #[derive(Clone, Copy, Debug)]
 enum NavigationEntry {

@@ -28,6 +28,7 @@ mod overflow;
 mod paint;
 mod pass;
 mod positioned;
+mod print;
 mod projection;
 mod replaced;
 mod scrollbar;
@@ -51,9 +52,9 @@ pub use capture::{
 };
 pub use environment::LayoutEnvironment;
 pub use error::LayoutError;
-pub use form::{form_control_text, select_control_texts};
+pub use form::form_control_text;
 pub use layout_tree::{
-    FrozenCoordinateSpace, FrozenEmbeddedFrame, FrozenLayoutBox, FrozenLayoutTree,
+    FramePlacement, FrozenCoordinateSpace, FrozenEmbeddedFrame, FrozenLayoutBox, FrozenLayoutTree,
     GeometryProvider, LayoutAnswers, LayoutBoxGeometry, LayoutBoxModel, LayoutCaretPosition,
     LayoutClipChainId, LayoutClipKind, LayoutClipNode, LayoutCoordinateSpaceId,
     LayoutCssImagePurpose, LayoutCssImageReference, LayoutDocumentMetrics, LayoutElementMetrics,
@@ -63,8 +64,8 @@ pub use layout_tree::{
     LayoutPassMetrics, LayoutPassResult, LayoutPoint, LayoutQuad, LayoutQuery, LayoutQueryAnswer,
     LayoutQueryBatch, LayoutRect, LayoutResizeObserverMetrics, LayoutResizeObserverSize,
     LayoutResolvedGridTrackList, LayoutResolvedGridTracks, LayoutScrollContainerMetrics,
-    LayoutScrollExtent, LayoutScrollIntoViewGeometry, LayoutScrollbarControls, LayoutSize,
-    LayoutTransform2D, LayoutTreeRetentionMetrics, LayoutUsedSize, LayoutViewport,
+    LayoutScrollExtent, LayoutScrollInput, LayoutScrollIntoViewGeometry, LayoutScrollbarControls,
+    LayoutSize, LayoutTransform2D, LayoutTreeRetentionMetrics, LayoutUsedSize, LayoutViewport,
     MAX_RETAINED_LAYOUT_BOXES, MAX_RETAINED_LAYOUT_FRAGMENTS, MAX_RETAINED_LAYOUT_TREE_BYTES,
     ScrollProjectionRefresh,
 };
@@ -74,17 +75,17 @@ pub use normalize_source::{
     NormalizedLayoutSourceNode, NormalizedLayoutSourceTree, normalize_layout_source,
 };
 pub use pass::{
-    AutoScrollbars, EmbeddedFramePaintRequest, EmbeddedFrameRenderer, EmbeddedFrameSnapshot,
-    LayoutFrameCoverage, LayoutPassRequest, LayoutSourceChange, MeasuredLayoutPass,
-    PreparedLayoutPass, RetainedLayoutWorld, ScreenshotLayoutRequest, build_layout_pass,
+    EmbeddedFramePaintRequest, EmbeddedFrameRenderer, EmbeddedFrameSnapshot, LayoutFrameCoverage,
+    LayoutPassRequest, LayoutSourceChange, MeasuredLayoutPass, PreparedLayoutPass,
+    RetainedLayoutWorld, ScreenshotLayoutRequest, build_layout_pass,
     build_layout_pass_with_embedded_frames, build_screenshot_snapshot, finish_measured_layout_pass,
     finish_prepared_layout_pass, measure_prepared_layout_pass, prepare_layout_pass,
     prepare_layout_pass_reusing,
 };
+pub use print::PrintBreaks;
 pub use scrollbar::{
-    LayoutControlSurfaceHit, LayoutScrollbarAxis, LayoutScrollbarColors, LayoutScrollbarCornerHit,
-    LayoutScrollbarGeometry, LayoutScrollbarGutter, LayoutScrollbarHit, LayoutScrollbarPart,
-    LayoutScrollbarWidth,
+    LayoutScrollbarAxis, LayoutScrollbarColors, LayoutScrollbarGeometry, LayoutScrollbarHit,
+    LayoutScrollbarPart, LayoutScrollbarWidth,
 };
 pub use snapshot::{
     PaintBlendMode, PaintBorderColors, PaintBorderStyle, PaintBorderStyles, PaintBoxShadow,
@@ -104,10 +105,10 @@ pub use source::{
     ChildBoxPolicy, InlineSvgConsumers, InlineSvgImageLookup, InlineSvgInput, InlineSvgInputLookup,
     LayoutCssImageState, LayoutElementCategory, LayoutElementMetadata, LayoutElementSemantics,
     LayoutFormControlData, LayoutFormControlKind, LayoutHyperlink, LayoutImageResource,
-    LayoutInputControlKind, LayoutListData, LayoutListRole, LayoutNamespace, LayoutPseudo,
-    LayoutReplacedKind, LayoutSource, LayoutSourceKind, LayoutStyleResolver, LayoutTableData,
-    LayoutTableRole, LayoutTextSelection, ReplacedMetrics, ResolvedLayoutElementStyles,
-    ResolvedLayoutPseudoStyle, html_display_contents_is_none,
+    LayoutInputControlKind, LayoutListData, LayoutListRole, LayoutListboxScope, LayoutNamespace,
+    LayoutPseudo, LayoutReplacedKind, LayoutSource, LayoutSourceKind, LayoutStyleResolver,
+    LayoutTableData, LayoutTableRole, LayoutTextSelection, ReplacedMetrics,
+    ResolvedLayoutElementStyles, ResolvedLayoutPseudoStyle, html_display_contents_is_none,
 };
 pub use style::{
     LayoutDisplay, LayoutInlineAlignment, LayoutListMarkerPosition, LayoutListMarkerType,

@@ -33,13 +33,14 @@ def data_url(data, media_type):
     return f"data:{media_type};base64," + base64.b64encode(data).decode()
 
 
-def capture(binary, output, name, html, url=None):
+def capture(binary, output, name, html, url=None, *, realtime=False):
     path = output / f"{name}.pdf"
     started = time.perf_counter()
     peak_kib = 0
     with path.open("wb") as target:
         process = subprocess.Popen(
-            [str(binary), "fetch", "--resource", "--layout", "--wait-until", "load",
+            [str(binary), "fetch", "--resource", "--realtime" if realtime else "--layout",
+             "--wait-until", "networkidle" if realtime else "load",
              "--log-level", "error", "--http-no-proxy", "*", "--dump", "pdf",
              url or data_url(html.encode(), "text/html")],
             stdout=target, stderr=subprocess.PIPE,
@@ -61,7 +62,7 @@ def capture(binary, output, name, html, url=None):
         raise RuntimeError(f"{name} failed: {stderr}")
     seconds = time.perf_counter() - started
     document = pymupdf.open(path)
-    text = " ".join(" ".join(page.get_text().split()) for page in document)
+    text = " ".join(word for page in document for word in page.get_text().split())
     (output / f"{name}.txt").write_text(text)
     document[0].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5)).save(output / f"{name}.png")
     links = [{"page": page.number, "kind": link["kind"],
@@ -95,9 +96,9 @@ def check_button_backgrounds(binary, output, html):
     reference = screenshot(binary, output, "backgrounds", html)
     with pymupdf.open(output / "backgrounds.pdf") as document:
         page = document[0]
-        # CLI PDF fits the viewport width inside the default 1 cm margins.
+        # Print geometry uses 72 points per 96 CSS pixels.
         margin = 72 / 2.54
-        scale = (page.rect.width - 2 * margin) / reference.width
+        scale = 72 / 96
         clip = pymupdf.Rect(margin, margin, page.rect.width - margin,
                             margin + reference.height * scale)
         rendered = page.get_pixmap(matrix=pymupdf.Matrix(1 / scale, 1 / scale), clip=clip)
@@ -151,7 +152,7 @@ def check_links(binary, output, style):
     # Explicit geometry avoids dependence on system fonts and viewport guesses.
     # Text uses bundled fonts; the child uses a vector icon without font lookup.
     html = style + """<base href="/fixtures/"><style>
-body{margin:0;height:3600px} a{color:#174ac0}
+body{margin:0;height:1700px} a{color:#174ac0}
 .box{position:absolute;display:block;width:100px;height:30px;line-height:30px}
 #relative{left:40px;top:40px;background:#c2d8ff}
 #wrap{position:absolute;left:40px;top:100px;width:100px;line-height:30px}
@@ -159,10 +160,10 @@ body{margin:0;height:3600px} a{color:#174ac0}
 #clip{position:absolute;left:40px;top:230px;width:70px;height:30px;overflow:hidden}
 #clip a{display:block;width:150px;height:30px;background:#c2d8ff}
 #internal{left:40px;top:300px} #named{left:170px;top:300px}
-#destination{position:absolute;left:40px;top:3200px;width:300px;height:30px;background:#5ac88c}
+#destination{position:absolute;left:40px;top:1400px;width:300px;height:30px;background:#5ac88c}
 iframe{position:absolute;left:300px;top:230px;width:180px;height:90px;border:0}
 #hidden{opacity:0;left:500px;top:40px}
-#spanning{position:absolute;left:600px;top:1600px;width:80px;height:1600px;background:#d0e6f8}
+#spanning{position:absolute;left:600px;top:820px;width:80px;height:360px;background:#d0e6f8}
 </style>
 <a class=box id=relative href="../target?q=1&amp;x=2">Relative</a>
 <div id=wrap><a href="https://links.example/wrapped">First Second</a></div>
@@ -183,7 +184,7 @@ display:block;width:100px;height:30px;background:#c2d8ff}</style><a href="child-
         with pymupdf.open(output / "links.pdf") as document:
             page = document[0]
             margin = 72 / 2.54
-            scale = (page.rect.width - margin * 2) / reference.width
+            scale = 72 / 96
             links = page.get_links()
             by_uri = {}
             for link in links:
@@ -230,20 +231,20 @@ display:block;width:100px;height:30px;background:#c2d8ff}</style><a href="child-
             assert min(reference.pixel(45, 45)[:3]) < 220
             assert min(reference.pixel(120, 250)[:3]) > 250, "overflow clip must hide content"
             internal = [link for link in links if link["kind"] == pymupdf.LINK_GOTO]
-            destination_page = int(3200 * scale / (page.rect.height - margin * 2))
+            destination_page = int(1400 * scale / (page.rect.height - margin * 2))
             assert destination_page > 0
             assert len(internal) == 2 and all(link["page"] == destination_page for link in internal), internal
             target = next(link for link in internal if abs(link["to"].x - (margin + 40 * scale)) < 1)
             near(target["to"], (margin + 40 * scale,
-                               margin + 3200 * scale - destination_page * (page.rect.height - margin * 2)))
+                               margin + 1400 * scale - destination_page * (page.rect.height - margin * 2)))
             assert all(margin <= link["to"].x <= margin + 340 * scale for link in internal), internal
             assert all("hidden" not in str(link) for page in document for link in page.get_links())
             assert len(document) == 2
             page_height = (page.rect.height - margin * 2) / scale
-            near(css_rect(by_uri["https://links.example/paged"][0]), (600, 1600, 680, page_height))
+            near(css_rect(by_uri["https://links.example/paged"][0]), (600, 820, 680, page_height))
             second = document[1].get_links()
             assert len(second) == 1 and second[0].get("uri") == "https://links.example/paged", second
-            near(css_rect(second[0]), (600, 0, 680, 3200 - page_height))
+            near(css_rect(second[0]), (600, 0, 680, 1180 - page_height))
             preview = document[1].get_pixmap()
             preview.save(output / "links-page-2.png")
             x, y = second[0]["from"].tl
@@ -252,6 +253,220 @@ display:block;width:100px;height:30px;background:#c2d8ff}</style><a href="child-
         assert "Destination" in text and "Hidden" not in text, text
         assert all("MoliPDFTest" in font for font in info["fonts"]), info["fonts"]
     return info
+
+
+def check_page_breaks_and_canvas(binary, output, style):
+    results = {}
+    for name, margin, between in (
+        ("overlapping-blocks", "-50px", ""),
+        ("overlapping-blocks-through-empty", "0", '<div style="margin-top:-50px"></div>'),
+        ("overlapping-blocks-through-empty-flow-root", "0",
+         '<div style="display:flow-root;height:0;margin-top:-50px"></div>'),
+    ):
+        html = "<!doctype html>" + style + f"""<style>
+@page {{ size: 400px 200px; margin: 0 }}
+html, body {{ margin: 0 }}
+#first {{ height: 100px; background: red; break-after: page }}
+#second {{ height: 100px; width: 200px; margin-top: {margin}; background: blue }}
+</style>
+<div id="first">First</div>{between}<div id="second">Second</div>"""
+        _, results[name] = capture(binary, output, name, html)
+        with pymupdf.open(output / f"{name}.pdf") as document:
+            assert [page.get_text().strip() for page in document] == ["First", "Second"]
+            first, second = [page.get_pixmap() for page in document]
+            assert first.pixel(50, 60) == (255, 0, 0)
+            assert second.pixel(50, 60) == (0, 0, 255)
+            assert second.pixel(200, 20) == (255, 255, 255)
+
+    for height, border_y, marker_y, following_y in (
+        ("auto", 78, 72, 90),
+        ("150px", 40, 35, 51),
+    ):
+        html = "<!doctype html>" + style + f"""<style>
+@page {{ size: 400px 200px; margin: 0 }}
+html, body {{ margin: 0 }}
+.wrapper {{ position: relative; height: {height}; background: #80ff80;
+  border-bottom: 8px solid #00aaff }}
+.first {{ height: 100px; break-after: page }}
+.second {{ height: 100px; margin-top: -50px }}
+.marker {{ position: absolute; width: 60px; height: 8px; left: 300px;
+  bottom: 0; background: #800080 }}
+.following {{ height: 20px; background: #ffff80 }}
+</style>
+<div class="wrapper">
+  <div class="first">First</div><div class="second">Second</div><div class="marker"></div>
+</div><div class="following">Following</div>"""
+        name = f"overlap-wrapper-{height}"
+        _, results[name] = capture(binary, output, name, html)
+        with pymupdf.open(output / f"{name}.pdf") as document:
+            assert [sorted(page.get_text().split()) for page in document] == [
+                ["First"], ["Following", "Second"],
+            ]
+            image = document[1].get_pixmap()
+            assert image.pixel(200, border_y - 6) == (128, 255, 128)
+            assert image.pixel(200, border_y) == (0, 170, 255)
+            assert image.pixel(240, marker_y) == (128, 0, 128)
+            assert image.pixel(200, following_y) == (255, 255, 128)
+
+    html = "<!doctype html>" + style + """<style>
+@page { size: 400px 400px; margin: 0 }
+html, body { margin: 0 }
+table { border-collapse: collapse }
+td { width: 80px; height: 30px; border: 8px solid red }
+</style>
+<div style="height: 100px">First</div>
+<div style="height: 20px; margin-top: -50px; break-before: page">Second</div>
+<table><tr><td>Cell</td></tr></table>"""
+    name = "overlap-keeps-collapsed-table-border"
+    _, results[name] = capture(binary, output, name, html)
+    with pymupdf.open(output / f"{name}.pdf") as document:
+        assert [page.get_text().split() for page in document] == [["First"], ["Second", "Cell"]]
+        image = document[1].get_pixmap()
+        red_rows = [y for y in range(34) if image.pixel(30, y) == (255, 0, 0)]
+        # An 8 CSS-pixel border occupies 6 points at the default print scale.
+        assert red_rows == list(range(15, 21)), red_rows
+
+    for height in (0, 40):
+        html = "<!doctype html>" + style + f"""<style>
+@page {{ size: 400px 200px; margin: 0 }}
+html, body {{ margin: 0 }}
+section {{ height: {height}px; line-height: 20px; break-after: page }}
+</style>
+<section><div>One<br>Two<br>Three<br>Four</div></section>"""
+        name = f"overflowing-last-block-{height}"
+        text, results[name] = capture(binary, output, name, html)
+        assert results[name]["pages"] == 1
+        assert text == "One Two Three Four", text
+
+    tile = pymupdf.Pixmap(pymupdf.csRGB, 16, 16, bytes((0, 255, 0)) * 256, False)
+    image_url = data_url(tile.tobytes("png"), "image/png")
+    for kind, background in (
+        ("color", "#00ff00"),
+        ("gradient", "linear-gradient(#00ff00, #00ff00)"),
+        ("repeated-gradient", "linear-gradient(#00ff00, #00ff00) 0 0 / 10px 10px"),
+        ("image", f'url("{image_url}")'),
+    ):
+        html = "<!doctype html>" + style + f"""<style>
+@page {{ size: 220px 220px; margin: 10px }}
+html {{ background: {background} }}
+html, body {{ margin: 0 }}
+section {{ height: 20px; break-after: page; background: red }}
+section + section {{ background: blue }}
+</style>
+<section>First</section><section>Second</section>"""
+        name = f"canvas-at-forced-break-{kind}"
+        # Realtime rendering discovers the image, and network idle lets it settle.
+        _, results[name] = capture(binary, output, name, html, realtime=kind == "image")
+        with pymupdf.open(output / f"{name}.pdf") as document:
+            assert [page.get_text().strip() for page in document] == ["First", "Second"]
+            for page, foreground in zip(document, [(255, 0, 0), (0, 0, 255)]):
+                image = page.get_pixmap()
+                assert image.pixel(100, 13) == foreground
+                assert image.pixel(100, 65) == (0, 255, 0)
+                assert image.pixel(100, 150) == (0, 255, 0)
+                assert image.pixel(2, 2) == (255, 255, 255)
+    return results
+
+
+def check_print_relayout_scope(binary, output, style):
+    results = {}
+    html = "<!doctype html>" + style + """<style>
+@page { size: 400px 240px; margin: 0 }
+html, body { margin: 0 }
+body { height: 240px }
+.vertical { writing-mode: vertical-rl; direction: ltr; width: 100px;
+  height: 100px; overflow: hidden }
+.vertical div { width: 20px; height: 30px; background: red }
+.first { height: 100px; break-after: page }
+.second { height: 100px; margin-top: -50px }
+</style>
+<div class="vertical"><div></div></div>
+<div class="first">First</div><div class="second">Second</div>"""
+    name = "print-relayout-keeps-vertical-sibling"
+    _, results[name] = capture(binary, output, name, html)
+    with pymupdf.open(output / f"{name}.pdf") as document:
+        assert [page.get_text().strip() for page in document] == ["First", "Second"]
+        first = document[0].get_pixmap()
+        assert first.pixel(65, 10) == (255, 0, 0), first.pixel(65, 10)
+        assert first.pixel(10, 10) == (255, 255, 255)
+
+    html = "<!doctype html>" + style + """<style>
+@page { size: 400px 300px; margin: 0 }
+html, body { margin: 0 }
+body { height: 400px }
+.host { position: relative; width: 100px; height: 100px }
+.absolute { position: absolute; left: 0; top: 0; width: 100px; height: 50px }
+.marker { display: block; width: 20px; height: 20px; background: red }
+.first { height: 100px; break-after: page }
+.second { height: 100px; margin-top: -50px }
+</style>
+<div class="host">X<span class="absolute"><span class="marker"></span></span></div>
+<div class="first">First</div><div class="second">Second</div>"""
+    name = "print-relayout-keeps-inline-positioned-descendant"
+    _, results[name] = capture(binary, output, name, html)
+    with pymupdf.open(output / f"{name}.pdf") as document:
+        assert [sorted(page.get_text().split()) for page in document] == [["First", "X"], ["Second"]]
+        first = document[0].get_pixmap()
+        assert first.pixel(12, 12) == (255, 0, 0), first.pixel(12, 12)
+        assert first.pixel(18, 12) == (255, 255, 255)
+
+    html = "<!doctype html>" + style + """<style>
+@page { size: 400px 200px; margin: 0 }
+html, body { margin: 0 }
+.first { box-sizing: border-box; height: 100px; padding-top: 60px;
+  break-after: page }
+.anchor { height: 0; margin-top: -50px; position: relative }
+.marker { position: absolute; top: 0; width: 10px; height: 10px; background: red }
+.second { height: 100px; margin-top: -20px }
+</style>
+<div class="first"><div class="anchor"><i class="marker"></i></div></div>
+<div class="second">Second</div>"""
+    name = "print-relayout-keeps-interior-empty-margin"
+    _, results[name] = capture(binary, output, name, html)
+    with pymupdf.open(output / f"{name}.pdf") as document:
+        assert [page.get_text().strip() for page in document] == ["", "Second"]
+        first = document[0].get_pixmap()
+        assert first.pixel(4, 10) == (255, 0, 0), first.pixel(4, 10)
+        assert first.pixel(4, 47) == (255, 255, 255)
+
+    html = "<!doctype html>" + style + """<style>
+@page { size: 100px 100px; margin: 0 }
+html, body { margin: 0 }
+html {
+  background-image: linear-gradient(#00ff00, #00ff00);
+  background-size: 5px 5px;
+}
+</style><span>One</span>"""
+    name = "one-page-repeated-gradient"
+    _, results[name] = capture(binary, output, name, html)
+    with pymupdf.open(output / f"{name}.pdf") as document:
+        assert len(document) == 1
+        image = document[0].get_pixmap()
+        for x, y in ((60, 10), (32, 34), (68, 68)):
+            assert image.pixel(x, y) == (0, 255, 0), (x, y, image.pixel(x, y))
+
+    html = "<!doctype html>" + style + """<style>
+@page { size: 816px 1056px; margin: 0 }
+html, body { margin: 0 }
+html {
+  background-image: conic-gradient(red, blue, red);
+  background-size: 1000px 1000px;
+}
+.wide { width: 5000px; height: 1px }
+</style><div class="wide"></div>"""
+    name = "wide-page-repeated-conic-gradient"
+    _, results[name] = capture(binary, output, name, html)
+    with pymupdf.open(output / f"{name}.pdf") as document:
+        assert len(document) == 1
+        image = document[0].get_pixmap()
+        first = image.pixel(30, 20)
+        assert min(first) < 128, first
+        # The 1000 CSS-pixel tile repeats every 122.4 PDF points after fitting.
+        for x, y in ((152, 20), (30, 142), (520, 754)):
+            repeated = image.pixel(x, y)
+            assert max(abs(a - b) for a, b in zip(first, repeated)) <= 5, (x, y, first, repeated)
+        assert abs(image.pixel(30, 95)[0] - first[0]) > 50
+    return results
 
 
 def check_translucent_colr(binary, output, pdftoppm):
@@ -355,6 +570,28 @@ color:white;background:#325dff;border:0;border-radius:12px;font:20px PDFTest}
     check_button_backgrounds(args.moli.resolve(), args.output_dir, html)
 
     results["links"] = check_links(args.moli.resolve(), args.output_dir, style)
+    results.update(check_page_breaks_and_canvas(args.moli.resolve(), args.output_dir, style))
+    results.update(check_print_relayout_scope(args.moli.resolve(), args.output_dir, style))
+
+    html = "<!doctype html>" + style + """<style>
+@page { size: A4; margin: 20mm }
+html, body { margin: 0 }
+section { break-after: page }
+section + section { margin-top: 16px }
+a { display: block; width: 120px; height: 24px }
+</style>
+<section><a href="https://example.com/first">Page one</a></section>
+<section><a href="https://example.com/second">Page two</a></section>"""
+    _, results["pagination"] = capture(args.moli.resolve(), args.output_dir, "pagination", html)
+    with pymupdf.open(args.output_dir / "pagination.pdf") as document:
+        assert [page.get_text().strip() for page in document] == ["Page one", "Page two"]
+        width, height, margin = (mm * 72 / 25.4 for mm in (210, 297, 20))
+        for page in document:
+            assert abs(page.rect.width - width) < 0.02
+            assert abs(page.rect.height - height) < 0.02
+            link = page.get_links()[0]["from"]
+            assert abs(link.x0 - margin) < 0.02
+            assert abs(link.y0 - (margin + page.number * 12)) < 0.02
 
     expected = ["Font Text 123 中文", "office fi ffi á", "Second page a", "abc אבג xyz",
                 "Color ★", "Weight 650", "Italic"]

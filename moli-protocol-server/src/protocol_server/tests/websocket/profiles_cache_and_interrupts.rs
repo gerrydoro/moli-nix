@@ -13,21 +13,37 @@ async fn websocket_cdp_host_file_policy_blocks_client_paths() {
     let context = cdp_create_browser_context(&mut socket, 1).await;
     let target = cdp_create_attached_target(&mut socket, 2, &context).await;
 
+    let messages = send_cdp_command(
+        &mut socket,
+        9,
+        "Browser.setDownloadBehavior",
+        None,
+        json!({
+            "behavior": "allowAndName",
+            "browserContextId": context,
+            "downloadPath": download_dir.path,
+            "eventsEnabled": true
+        }),
+    )
+    .await;
+    let reply = messages.iter().find(|reply| reply["id"] == 9).unwrap();
+    assert_eq!(reply, &json!({"id": 9, "result": {}}));
+
+    let messages = send_cdp_command(
+        &mut socket,
+        10,
+        "Page.setDownloadBehavior",
+        Some(target.session_id.as_str()),
+        json!({"behavior": "allow", "downloadPath": download_dir.path}),
+    )
+    .await;
+    let reply = messages.iter().find(|reply| reply["id"] == 10).unwrap();
+    assert_eq!(
+        reply,
+        &json!({"id": 10, "sessionId": target.session_id, "result": {}})
+    );
+
     let cases = [
-        (
-            "Browser.setDownloadBehavior",
-            None,
-            json!({
-                "behavior": "allow", "downloadPath": download_dir.path
-            }),
-        ),
-        (
-            "Page.setDownloadBehavior",
-            Some(target.session_id.as_str()),
-            json!({
-                "behavior": "allow", "downloadPath": download_dir.path
-            }),
-        ),
         (
             "DOM.setFileInputFiles",
             Some(target.session_id.as_str()),
@@ -45,7 +61,7 @@ async fn websocket_cdp_host_file_policy_blocks_client_paths() {
         ),
     ];
     for (index, (method, session, params)) in cases.into_iter().enumerate() {
-        let id = 10 + index as u64;
+        let id = 11 + index as u64;
         let messages = send_cdp_command(&mut socket, id, method, session, params).await;
         let reply = messages.iter().find(|reply| reply["id"] == id).unwrap();
         assert!(

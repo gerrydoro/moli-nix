@@ -110,6 +110,114 @@ async fn realtime_scroll_reprojects_nested_frame_pointer_coordinates() {
     assert_eq!(vm.layout_pass_observability_for_test().1, builds);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn nested_fractional_frame_geometry_matches_hit_testing_and_pointer_coordinates() {
+    use moli_page_types::LayoutPolicy;
+
+    for policy in [LayoutPolicy::Lazy, LayoutPolicy::Realtime] {
+        let mut vm = captured_child_vm(true, false).await;
+        vm.set_layout_policy(policy);
+        vm.eval(r#"
+            document.body.style.height='2000px';
+            frame.contentDocument.body.style.height='2000px';
+            frame.style.cssText='position:absolute;left:100px;top:100px;width:200.375px;height:120.625px;border:0;transform-origin:0 0;transform:scale(1.5)';
+            inner.style.cssText='position:absolute;left:20px;top:40px;width:100.5px;height:80.5px;border:0;zoom:1.25;transform-origin:0 0;transform:matrix(1,.125,.25,1,0,0)';
+        "#).unwrap();
+        vm.publish_layout_for_test().unwrap();
+        assert_eq!(
+            vm.eval("scrollTo(0,30);frame.contentWindow.scrollTo(0,20);JSON.stringify([scrollY,frame.contentWindow.scrollY])").unwrap(),
+            "[30,20]"
+        );
+        vm.publish_layout_for_test().unwrap();
+        let target = {
+            let host = vm._context_host.borrow();
+            let inner = host.child_browsing_context_handles_in_document_order()[1];
+            let document = host.child_browsing_context_document_handle(inner).unwrap();
+            host.dom_host()
+                .element_handle_by_id_in_subtree(document, "captured")
+                .unwrap()
+        };
+        let rect = vm
+            .client_rect_for_live_node_handle(target)
+            .unwrap()
+            .unwrap();
+        let x = (rect.left + rect.right) / 2.0;
+        let y = (rect.top + rect.bottom) / 2.0;
+        assert_eq!(
+            vm.observable_deep_hit_test_for_current_document(
+                moli_layout::LayoutPoint::new(x as f32, y as f32),
+                crate::native_bridge::element::InputHitTestPolicy::INTERACTIVE,
+            )
+            .unwrap(),
+            Some(target)
+        );
+        dispatch(&mut vm, "mousemove", x, y, 0);
+        let event: serde_json::Value =
+            serde_json::from_str(&vm.eval("JSON.stringify(events.at(-1))").unwrap()).unwrap();
+        assert_eq!(event[0], "pointermove");
+        assert_eq!(event[1], "captured");
+        assert!(
+            (event[2].as_f64().unwrap() - 40.0).abs() < 0.001,
+            "{policy:?}: {event}"
+        );
+        assert!(
+            (event[3].as_f64().unwrap() - 40.0).abs() < 0.001,
+            "{policy:?}: {event}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_frame_geometry_waits_for_matching_ancestor_layout() {
+    let mut vm = captured_child_vm(true, false).await;
+    vm.set_layout_policy(moli_page_types::LayoutPolicy::Realtime);
+    vm.eval("inner.style.left='10%'").unwrap();
+    vm.publish_layout_for_test().unwrap();
+    let (document, target, sample) = {
+        let host = vm._context_host.borrow();
+        let inner = host.child_browsing_context_handles_in_document_order()[1];
+        let document = host.child_browsing_context_document_handle(inner).unwrap();
+        let target = host
+            .dom_host()
+            .element_handle_by_id_in_subtree(document, "captured")
+            .unwrap();
+        (document, target, host.published_frame_geometry().unwrap())
+    };
+    assert_eq!(
+        vm.eval("frame.style.width='260px';frame.offsetWidth")
+            .unwrap(),
+        "260"
+    );
+    {
+        let host = vm._context_host.borrow();
+        assert!(sample.root_to_viewport(&host, document).is_some());
+        assert!(
+            host.input_frame_transform(document, Some(&sample))
+                .is_none()
+        );
+    }
+    let point = moli_layout::LayoutPoint::new(150.0, 100.0);
+    let quad = moli_layout::LayoutQuad { points: [point; 4] };
+    let mut quads = [quad];
+    assert!(matches!(
+        vm.compose_layout_quads_to_top(document, &mut quads),
+        Err(moli_layout::LayoutError::NoLayoutSnapshot)
+    ));
+    assert_eq!(quads, [quad]);
+
+    assert!(
+        vm.client_rect_for_live_node_handle(target)
+            .unwrap()
+            .is_some()
+    );
+    let host = vm._context_host.borrow();
+    let current = host.input_frame_transform(document, Some(&sample)).unwrap();
+    assert_eq!(
+        current.map_point(point),
+        moli_layout::LayoutPoint::new(24.0, 30.0)
+    );
+}
+
 async fn assert_removed_pointer_target_preserves_frame_coordinates(
     pointer_type: &str,
     scaled: bool,
@@ -548,6 +656,84 @@ async fn tap_mousemove_keeps_child_coordinates_after_mouseover_invalidates_layou
         vm.eval("JSON.stringify(tapSamples)").unwrap(),
         r#"[["mouseover",30,30,130,90],["mousemove",30,30,130,90]]"#
     );
+}
+
+async fn realtime_nested_tap_samples(callback: &str, mutation: &str) -> serde_json::Value {
+    let mut vm = captured_child_vm(true, false).await;
+    vm.set_layout_policy(moli_page_types::LayoutPolicy::Realtime);
+    vm.eval(&format!(
+        r#"
+        inner.style.left='10%';
+        globalThis.tapSamples=[];
+        globalThis.parentWidths=[];
+        for(const type of ['mouseover','mousemove','mousedown','mouseup','click']) {{
+            captured.addEventListener(type,event=>
+                tapSamples.push([event.type,event.clientX,event.clientY,event.screenX,event.screenY]));
+        }}
+        captured.addEventListener('{callback}',()=>{{
+            {mutation}
+            parentWidths.push(frame.offsetWidth);
+        }}, {{once:true}});
+        "#,
+    ))
+    .unwrap();
+    for event in ["touchstart", "touchend"] {
+        assert!(
+            vm.dispatch_touch_event_at_point(150.0, 100.0, event, false)
+                .unwrap()
+                .handled
+        );
+    }
+    serde_json::from_str(
+        &vm.eval("JSON.stringify([parentWidths,tapSamples])")
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_nested_tap_refreshes_coordinates_after_partial_layout() {
+    for (callback, expected) in [
+        (
+            "mouseover",
+            serde_json::json!([
+                ["mouseover", 30, 30, 150, 100],
+                ["mousemove", 25, 30, 150, 100],
+                ["mousedown", 25, 30, 150, 100],
+                ["mouseup", 25, 30, 150, 100],
+                ["click", 25, 30, 150, 100],
+            ]),
+        ),
+        (
+            "mouseup",
+            serde_json::json!([
+                ["mouseover", 30, 30, 150, 100],
+                ["mousemove", 30, 30, 150, 100],
+                ["mousedown", 30, 30, 150, 100],
+                ["mouseup", 30, 30, 150, 100],
+                ["click", 25, 30, 150, 100],
+            ]),
+        ),
+    ] {
+        let actual = realtime_nested_tap_samples(callback, "frame.style.width='250px';").await;
+        assert_eq!(actual, serde_json::json!([[250], expected]), "{callback}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_nested_tap_stops_when_frame_projection_disappears() {
+    for (mutation, width) in [
+        ("frame.style.display='none';", 0),
+        ("frame.style.transform='scale(0)';", 200),
+        ("frame.remove();", 0),
+    ] {
+        let actual = realtime_nested_tap_samples("mouseover", mutation).await;
+        assert_eq!(
+            actual,
+            serde_json::json!([[width], [["mouseover", 30, 30, 150, 100]]]),
+            "{mutation}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

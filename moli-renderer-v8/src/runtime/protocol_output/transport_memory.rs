@@ -347,9 +347,6 @@ fn owner_action_transport_charge_bytes(action: &RendererOwnerAction) -> usize {
         RendererOwnerAction::SubresourceContinue { event, .. } => {
             event.renderer_transport_charge_bytes()
         }
-        RendererOwnerAction::DetachedParserScriptFetchPause { info, .. } => {
-            info.renderer_transport_charge_bytes()
-        }
         RendererOwnerAction::SharedWorkerTargetLifecycle(event) => {
             shared_worker_event_transport_charge_bytes(event)
         }
@@ -367,23 +364,7 @@ use crate::protocol_types::transport_headers_charge_bytes as headers_charge;
 fn child_frame_document_network_charge(
     snapshot: &crate::protocol_types::ChildFrameDocumentNetworkSnapshot,
 ) -> usize {
-    [
-        snapshot.request_url.as_str(),
-        snapshot.request_method.as_str(),
-        snapshot.final_url.as_str(),
-    ]
-    .into_iter()
-    .map(string_charge)
-    .sum::<usize>()
-    .saturating_add(headers_charge(&snapshot.request_headers))
-    .saturating_add(headers_charge(&snapshot.response_headers))
-    .saturating_add(
-        snapshot
-            .response_body
-            .as_ref()
-            .map(|body| body.renderer_transport_retained_memory_bytes())
-            .unwrap_or_default(),
-    )
+    snapshot.renderer_transport_charge_bytes()
 }
 
 fn runtime_inspector_message_transport_charge_bytes(

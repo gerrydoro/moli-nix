@@ -678,13 +678,17 @@ fn css_style_property_accessors_reject_prototype_receivers() {
   const pageStyle = style.sheet.cssRules[0].style;
   const inlineStyle = document.createElement('div').style;
   inlineStyle.cssFloat = 'left';
+  const cssFloat = Object.getOwnPropertyDescriptor(CSSStyleProperties.prototype, 'cssFloat');
   return [
     pageStyle.marginTop,
     probe(() => CSSPageDescriptors.prototype.marginTop),
     probe(() => { CSSPageDescriptors.prototype.marginTop = '2px'; return 'set'; }),
     inlineStyle.cssFloat,
     probe(() => CSSStyleProperties.prototype.cssFloat),
-    probe(() => { CSSStyleProperties.prototype.cssFloat = 'right'; return 'set'; })
+    probe(() => { CSSStyleProperties.prototype.cssFloat = 'right'; return 'set'; }),
+    String(pageStyle.cssFloat),
+    probe(() => cssFloat.get.call(pageStyle)),
+    probe(() => cssFloat.set.call(pageStyle, 'right')),
   ].join('|');
 })()
 "#,
@@ -693,7 +697,10 @@ fn css_style_property_accessors_reject_prototype_receivers() {
 
     assert_eq!(
         result,
-        "1px|throw:TypeError|throw:TypeError|left|throw:TypeError|throw:TypeError"
+        concat!(
+            "1px|throw:TypeError|throw:TypeError|left|throw:TypeError|throw:TypeError|",
+            "undefined|throw:TypeError|throw:TypeError",
+        )
     );
 }
 #[test]
@@ -716,7 +723,8 @@ fn css_style_property_accessors_keep_webidl_descriptors_when_template_installed(
     ].join(',');
   };
   return [
-    describe(CSSStyleDeclaration.prototype, 'cssFloat'),
+    Object.hasOwn(CSSStyleDeclaration.prototype, 'cssFloat'),
+    describe(CSSStyleProperties.prototype, 'cssFloat'),
     Object.hasOwn(CSSStyleDeclaration.prototype, 'colorAdjust'),
     Object.hasOwn(CSSStyleProperties.prototype, 'color'),
     describe(CSSFontFaceDescriptors.prototype, 'fontFamily'),
@@ -730,7 +738,7 @@ fn css_style_property_accessors_keep_webidl_descriptors_when_template_installed(
     assert_eq!(
         result,
         concat!(
-            "get cssFloat,0,set cssFloat,1,true,true|false|false|",
+            "false|get cssFloat,0,set cssFloat,1,true,true|false|false|",
             "get fontFamily,0,set fontFamily,1,true,true|",
             "get marginTop,0,set marginTop,1,true,true",
         )
@@ -926,7 +934,7 @@ fn css_style_declaration_exposes_named_properties_on_instances() {
     !Object.hasOwn(CSSStyleDeclaration.prototype, 'webkitTransform'),
     !Object.hasOwn(CSSStyleProperties.prototype, 'color'),
     Reflect.ownKeys(CSSStyleDeclaration.prototype).map(String).join(',') ===
-      'cssText,length,parentRule,cssFloat,getPropertyPriority,getPropertyValue,item,removeProperty,' +
+      'cssText,length,parentRule,getPropertyPriority,getPropertyValue,item,removeProperty,' +
       'setProperty,constructor,Symbol(Symbol.toStringTag),Symbol(Symbol.iterator)',
   ].every(Boolean);
 })()
@@ -3182,4 +3190,27 @@ fn windowless_inline_style_tracks_native_attributes_and_adoption() {
       if (style.length !== 0 || style.cssText !== '') throw Error('attribute removal');
       return 'pass';
     })()"#).unwrap(), "pass");
+}
+
+#[test]
+fn inline_cssom_uses_the_null_namespace_style_attribute() {
+    let mut vm = new_storage_test_vm("https://inline-style-namespace.test/");
+    let result = vm
+        .eval(
+            r#"
+(() => {
+  const element = document.createElement('div');
+  const namespace = 'urn:attribute-test';
+  element.setAttributeNS(namespace, 'style', 'color: red');
+  const style = element.style;
+  if (style.color !== '' || element.hasAttributeNS(null, 'style')) return false;
+  style.setProperty('color', 'green');
+  return style.color === 'green' &&
+    element.getAttribute('style') === 'color: red' &&
+    element.getAttributeNS(null, 'style') === 'color: green;';
+})()
+"#,
+        )
+        .expect("write inline CSS without changing a same-named attribute");
+    assert_eq!(result, "true");
 }

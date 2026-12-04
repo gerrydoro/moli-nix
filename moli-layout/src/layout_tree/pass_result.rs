@@ -2,7 +2,7 @@
 
 use std::{fmt::Debug, hash::Hash, ops::Deref, time::Duration};
 
-use crate::{LayoutError, PaintDiagnostic, PaintSnapshot};
+use crate::{LayoutError, PaintDiagnostic, PaintSnapshot, PrintBreaks};
 
 use super::{
     query::{LayoutAnswers, LayoutQueryBatch},
@@ -54,16 +54,11 @@ pub struct LayoutPassMetrics {
     pub numeric_first_pass_elapsed: Duration,
     pub numeric_followup_passes_elapsed: Duration,
     pub overflow_detection_elapsed: Duration,
-    pub scrollbar_feedback_elapsed: Duration,
     pub embedded_frame_elapsed: Duration,
     pub projection_elapsed: Duration,
     pub numeric_layout_pass_count: usize,
-    /// Number of box-cache entries explicitly invalidated across automatic
-    /// scrollbar feedback iterations. Unchanged subtrees stay cacheable.
-    pub numeric_feedback_invalidated_node_count: usize,
-    /// Boxes whose local or descendant overflow was recomputed after the
-    /// initial linear overflow projection. Unaffected branches are excluded.
-    pub numeric_feedback_overflow_recomputed_node_count: usize,
+    /// Roots whose local numeric layout was accepted for this publication.
+    pub subtree_layout_root_count: usize,
     pub box_count: usize,
     /// Construction boxes kept from the previous screen layout.
     pub retained_box_count: usize,
@@ -102,6 +97,7 @@ where
     pub diagnostics: Vec<PaintDiagnostic>,
     pub metrics: LayoutPassMetrics,
     paint_snapshot: Option<PaintSnapshot>,
+    pub print_breaks: Option<Box<PrintBreaks>>,
     css_image_references: Vec<LayoutCssImageReference<N>>,
     retained_layout: Option<Box<crate::RetainedLayoutWorld<N>>>,
 }
@@ -149,17 +145,22 @@ where
         self.tree
     }
 
-    /// Consumes all products needed to compose an embedded frame into its
-    /// parent pass, including resource discovery metadata from that child.
-    pub fn into_embedded_snapshot(self) -> crate::EmbeddedFrameSnapshot<N> {
-        crate::EmbeddedFrameSnapshot {
-            tree: self.tree,
+    /// Splits the products composed into the parent from the work retained by
+    /// this Document's owner.
+    pub fn into_embedded_snapshot(
+        self,
+    ) -> (
+        FrozenLayoutTree<N>,
+        crate::EmbeddedFrameSnapshot<N>,
+        Option<Box<crate::RetainedLayoutWorld<N>>>,
+    ) {
+        let snapshot = crate::EmbeddedFrameSnapshot {
             paint: self.paint_snapshot,
             css_image_references: self.css_image_references,
-            retained_layout: self.retained_layout,
             retained_box_count: self.metrics.retained_box_count
                 + self.metrics.retained_embedded_box_count,
-        }
+        };
+        (self.tree, snapshot, self.retained_layout)
     }
 
     pub fn has_reusable_layout_work(&self) -> bool {
@@ -207,6 +208,7 @@ where
         diagnostics: Vec<PaintDiagnostic>,
         metrics: LayoutPassMetrics,
         paint_snapshot: Option<PaintSnapshot>,
+        print_breaks: Option<Box<PrintBreaks>>,
         css_image_references: Vec<LayoutCssImageReference<N>>,
         retained_layout: Option<Box<crate::RetainedLayoutWorld<N>>>,
     ) -> Self {
@@ -215,6 +217,7 @@ where
             diagnostics,
             metrics,
             paint_snapshot,
+            print_breaks,
             css_image_references,
             retained_layout,
         }

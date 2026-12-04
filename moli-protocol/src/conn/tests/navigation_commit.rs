@@ -87,19 +87,23 @@ async fn prepare_commit_fixture(
         .unwrap()
     } else {
         ctx.with_fixture(|conn| {
+            let (load_inputs, head) = conn
+                .prepare_synthetic_navigation_head(
+                    Some(&token),
+                    &navigation,
+                    navigation.requested_url.clone(),
+                    200,
+                    vec![("Content-Type".into(), b"text/html".to_vec())],
+                    None,
+                )
+                .unwrap();
             conn.prepare_synthetic_navigation_response(
-                Some(&token),
                 &navigation,
-                navigation.requested_url.clone(),
-                200,
-                vec![("Content-Type".into(), b"text/html".to_vec())],
+                load_inputs,
+                head,
                 CapturedBody::from_string("<title>prepared</title><p>first</p>".into()),
-                None,
-                Default::default(),
-                Default::default(),
             )
         })
-        .unwrap()
         .run()
         .await
         .unwrap()
@@ -435,7 +439,7 @@ let slot = conn
                         .runtime_session_owner_slot_for_owner(&navigation.owner)
                         .unwrap();
                     assert!(
-                        slot.accepts_parser_script_fetch_source(source),
+                        slot.accepts_resource_fetch_source(source),
                         "the original parser retains progress authority until binding handoff"
                     );
                     let (page, binding) = slot

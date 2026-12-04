@@ -2,14 +2,13 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use moli_encoding::decode_classic_script_source;
-use moli_fetch::{RequestCredentialsMode, RequestMode};
+use moli_fetch::{Request, RequestCredentialsMode, RequestMode};
 use moli_web_mime::{
     FetchDestination, MimeSniffingContext, ScriptResponseMimeError, check_script_response_mime,
     computed_response_mime_type, is_webassembly_mime,
 };
 use parking_lot::Mutex;
 use tokio::sync::Notify;
-use url::Url;
 
 use crate::{
     network::{RendererResourceTaskRunner, ResourceRequestClient},
@@ -24,13 +23,6 @@ pub(crate) use moli_parser::{
 #[derive(Clone)]
 pub(crate) struct SharedScriptSourceLoad {
     inner: Arc<SharedScriptSourceLoadInner>,
-}
-
-#[derive(Debug)]
-pub(crate) struct SharedScriptSourceLoadCompleter {
-    load: SharedScriptSourceLoad,
-    owner_wake: Option<crate::page_task_queue::RendererOwnerWakeSender>,
-    network_request_handle: Option<crate::types::SubresourceNetworkRequestHandle>,
 }
 
 impl std::fmt::Debug for SharedScriptSourceLoad {
@@ -143,20 +135,6 @@ impl SharedScriptSourceLoad {
         load
     }
 
-    pub(crate) fn pending_with_owner_wake(
-        owner_wake: Option<crate::page_task_queue::RendererOwnerWakeSender>,
-    ) -> (Self, SharedScriptSourceLoadCompleter) {
-        let load = Self::pending();
-        (
-            load.clone(),
-            SharedScriptSourceLoadCompleter {
-                load,
-                owner_wake,
-                network_request_handle: None,
-            },
-        )
-    }
-
     pub(crate) fn register_completion_wake(&self, wake: impl FnOnce() + Send + 'static) {
         let wake = {
             let mut state = self.inner.state.lock();
@@ -194,7 +172,6 @@ impl SharedScriptSourceLoad {
             source_result: Ok(source.into()),
             source_bytes: None,
             network_result: None,
-            network_request_handle: None,
         });
         load
     }
@@ -206,7 +183,6 @@ impl SharedScriptSourceLoad {
             source_result: Err(error.into()),
             source_bytes: None,
             network_result: None,
-            network_request_handle: None,
         });
         load
     }
@@ -221,7 +197,6 @@ impl SharedScriptSourceLoad {
             source_result,
             source_bytes: None,
             network_result,
-            network_request_handle: None,
         });
         load
     }
@@ -238,42 +213,9 @@ impl SharedScriptSourceLoad {
                 source_result: task.await,
                 source_bytes: None,
                 network_result: None,
-                network_request_handle: None,
             });
         });
         load
-    }
-}
-
-impl SharedScriptSourceLoadCompleter {
-    pub(crate) fn with_network_request_handle(
-        mut self,
-        handle: crate::types::SubresourceNetworkRequestHandle,
-    ) -> Self {
-        self.network_request_handle = Some(handle);
-        self
-    }
-
-    pub(crate) fn finish(mut self, result: PreparedScriptSourceLoadOutcome) {
-        self.complete(result);
-    }
-
-    fn complete(&mut self, mut result: PreparedScriptSourceLoadOutcome) {
-        result.network_request_handle = self.network_request_handle;
-        self.load.finish(result);
-        if let Some(owner_wake) = self.owner_wake.take() {
-            owner_wake.signal_parse_time_document_script_work();
-        }
-    }
-}
-
-impl Drop for SharedScriptSourceLoadCompleter {
-    fn drop(&mut self) {
-        if self.load.try_outcome().is_none() {
-            self.complete(failed_external_script_source_load_outcome(
-                "parser script fetch interception closed before completion".to_owned(),
-            ));
-        }
     }
 }
 
@@ -300,7 +242,6 @@ pub(crate) struct PreparedScriptSourceLoadOutcome {
     pub(crate) source_result: std::result::Result<String, String>,
     pub(crate) source_bytes: Option<Vec<u8>>,
     pub(crate) network_result: Option<SharedNavigationResponseResult>,
-    pub(crate) network_request_handle: Option<crate::types::SubresourceNetworkRequestHandle>,
 }
 
 pub(crate) fn script_preload_network_result(
@@ -341,53 +282,92 @@ async fn load_prepared_script_source_outcome_with_optional_load(
                 source_result: Ok(source.clone()),
                 source_bytes: None,
                 network_result: None,
-                network_request_handle: None,
             }
         }
         ScriptSource::LoadedBinary { source, bytes } => PreparedScriptSourceLoadOutcome {
             source_result: Ok(source.clone()),
             source_bytes: Some(bytes.clone()),
             network_result: None,
-            network_request_handle: None,
         },
         ScriptSource::External => {
-            if let Some(outcome) = local_or_unsupported_external_script_source_load_outcome(
+            let request = external_script_request(script, request_origin, request_resource_type);
+            load_external_script_source_outcome(
                 script,
                 request_origin,
+                loader,
                 document_character_set,
-            ) {
-                return outcome;
-            }
-            let request = external_script_request(script, request_origin, request_resource_type);
-            // Box the streaming fetch future so parser/script planning does not
-            // inherit the chunk collector's larger state machine across awaits.
-            let response = if let Some(load) = resource_load {
-                Box::pin(loader.fetch_cacheable_script_text_stream_with_load(request, load)).await
-            } else {
-                Box::pin(loader.fetch_cacheable_script_text_stream(request)).await
-            };
-            match response {
-                Ok(response) => {
-                    let response = crate::protocol_types::NavigationResponse::from(response);
-                    external_script_source_load_outcome_from_response(
-                        script,
-                        request_origin,
-                        response,
-                        document_character_set,
-                        loader.web_security_disabled(),
-                    )
-                }
-                Err(error) => {
-                    let error = format!("failed to fetch script `{}`: {error}", script.url);
-                    PreparedScriptSourceLoadOutcome {
-                        source_result: Err(error.clone()),
-                        source_bytes: None,
-                        network_result: Some(Arc::new(Err(error))),
-                        network_request_handle: None,
-                    }
-                }
-            }
+                request,
+                resource_load,
+            )
+            .await
         }
+    }
+}
+
+pub(crate) async fn load_external_script_source_outcome(
+    script: &PreparedScript,
+    request_origin: &moli_url::WebOrigin,
+    loader: &ResourceRequestClient,
+    document_character_set: Option<&str>,
+    request: Request,
+    resource_load: Option<crate::network::loads::ResourceLoadLease>,
+) -> PreparedScriptSourceLoadOutcome {
+    if let Some(outcome) = local_or_unsupported_external_script_source_load_outcome(script) {
+        return outcome;
+    }
+    // Box the streaming fetch future so parser/script planning does not
+    // inherit the chunk collector's larger state machine across awaits.
+    let response = Box::pin(loader.fetch_resource_text(
+        request,
+        crate::types::SubresourceResourceType::Script,
+        if script.fetch_metadata.parser_inserted {
+            crate::types::SubresourceRequestInitiatorType::Parser
+        } else {
+            crate::types::SubresourceRequestInitiatorType::Script
+        },
+        resource_load,
+    ))
+    .await;
+    external_script_source_load_outcome_from_resource(
+        script,
+        request_origin,
+        response,
+        document_character_set,
+        loader.web_security_disabled(),
+    )
+}
+
+fn external_script_source_load_outcome_from_resource(
+    script: &PreparedScript,
+    request_origin: &moli_url::WebOrigin,
+    response: crate::network::ResourceLoadOutcome,
+    document_character_set: Option<&str>,
+    web_security_disabled: bool,
+) -> PreparedScriptSourceLoadOutcome {
+    let result = response
+        .response
+        .map(crate::protocol_types::NavigationResponse::from)
+        .map_err(|error| format!("failed to fetch script `{}`: {error}", script.url));
+    match response.source {
+        crate::network::ResourceResponseSource::Network => {
+            external_script_source_load_outcome_from_result(
+                script,
+                request_origin,
+                result,
+                document_character_set,
+                web_security_disabled,
+            )
+        }
+        crate::network::ResourceResponseSource::ServiceWorker(filter) => match result {
+            Ok(response) => external_script_source_load_outcome_from_response_inner(
+                script,
+                response,
+                document_character_set,
+                filter,
+                None,
+            ),
+            Err(error) => failed_external_script_source_load_outcome(error),
+        },
     }
 }
 
@@ -421,82 +401,40 @@ pub(crate) async fn load_service_worker_aware_external_script_source_outcome(
     script: &PreparedScript,
     request_origin: &moli_url::WebOrigin,
     loader: &ResourceRequestClient,
-    resource_task_runner: RendererResourceTaskRunner,
     document_character_set: Option<&str>,
     request_resource_type: Option<moli_fetch::RequestResourceType>,
-    browser_context_runtime: crate::runtime::RendererBrowserContextRuntime,
-    service_worker_client_id: crate::service_worker_runtime::ServiceWorkerClientId,
-    document_url: Url,
+    service_worker: crate::network::ResourceServiceWorkerContext,
     resource_load: Option<crate::network::loads::ResourceLoadLease>,
 ) -> PreparedScriptSourceLoadOutcome {
-    if let Some(outcome) = local_or_unsupported_external_script_source_load_outcome(
-        script,
-        request_origin,
-        document_character_set,
-    ) {
+    if let Some(outcome) = local_or_unsupported_external_script_source_load_outcome(script) {
         return outcome;
     }
     let request = external_script_request(script, request_origin, request_resource_type);
-    let fetch = browser_context_runtime.fetch_service_worker_subresource_for_client_with_metadata(
-        service_worker_client_id,
-        document_url,
-        &request,
-        loader,
-        resource_task_runner,
-        crate::service_worker_runtime::ServiceWorkerRequestDestination::Script,
+    let response = Box::pin(loader.fetch_resource_text_with_service_worker(
+        request,
         crate::types::SubresourceResourceType::Script,
-    );
-    let response = if let Some(load) = resource_load.as_ref() {
-        let cancel = moli_fetch::FetchCancelHandle::new();
-        load.attach_cancel_handle(cancel.clone());
-        tokio::select! {
-            response = fetch => response,
-            () = cancel.cancelled() => {
-                return failed_external_script_source_load_outcome(
-                    moli_fetch::NET_ERR_ABORTED_ERROR_TEXT.to_owned(),
-                );
-            }
-        }
-    } else {
-        fetch.await
-    };
-    match response {
-        Ok(Some(response)) => external_script_source_load_outcome_from_response_inner(
-            script,
-            *response.response,
-            document_character_set,
-            response.response_filter,
-            None,
-        ),
-        Ok(None) => {
-            load_prepared_script_source_outcome_with_optional_load(
-                script,
-                request_origin,
-                loader,
-                document_character_set,
-                request_resource_type,
-                resource_load,
-            )
-            .await
-        }
-        Err(error) => {
-            let message = format!("failed to fetch script `{}`: {error}", script.url);
-            PreparedScriptSourceLoadOutcome {
-                source_result: Err(message.clone()),
-                source_bytes: None,
-                network_result: Some(Arc::new(Err(message))),
-                network_request_handle: None,
-            }
-        }
-    }
+        if script.fetch_metadata.parser_inserted {
+            crate::types::SubresourceRequestInitiatorType::Parser
+        } else {
+            crate::types::SubresourceRequestInitiatorType::Script
+        },
+        resource_load,
+        Some(service_worker),
+    ))
+    .await;
+    external_script_source_load_outcome_from_resource(
+        script,
+        request_origin,
+        response,
+        document_character_set,
+        loader.web_security_disabled(),
+    )
 }
 
 /// A granted file URL is left to the request client, which decides whether
 /// this document may read it.
 fn local_or_unsupported_external_script_source_load_outcome(
     script: &PreparedScript,
-    request_origin: &moli_url::WebOrigin,
-    document_character_set: Option<&str>,
 ) -> Option<PreparedScriptSourceLoadOutcome> {
     match script.url.scheme() {
         "data" => Some(PreparedScriptSourceLoadOutcome {
@@ -504,25 +442,8 @@ fn local_or_unsupported_external_script_source_load_outcome(
                 .map_err(|error| error.to_string()),
             source_bytes: None,
             network_result: None,
-            network_request_handle: None,
         }),
-        "blob" => Some(match crate::network_host::local_url_response(&script.url) {
-            Some(response) => {
-                let response = crate::protocol_types::NavigationResponse::from(response);
-                external_script_source_load_outcome_from_response(
-                    script,
-                    request_origin,
-                    response,
-                    document_character_set,
-                    false,
-                )
-            }
-            None => failed_external_script_source_load_outcome(format!(
-                "failed to fetch script `{}`: blob URL is unavailable",
-                script.url
-            )),
-        }),
-        "http" | "https" | "file" => None,
+        "http" | "https" | "file" | "blob" => None,
         scheme => Some(failed_external_script_source_load_outcome(format!(
             "failed to fetch script `{}`: URL scheme `{scheme}` is not allowed",
             script.url
@@ -532,17 +453,11 @@ fn local_or_unsupported_external_script_source_load_outcome(
 
 pub(crate) fn immediate_external_script_source_load_outcome(
     script: &PreparedScript,
-    request_origin: &moli_url::WebOrigin,
-    document_character_set: Option<&str>,
 ) -> Option<PreparedScriptSourceLoadOutcome> {
     if !matches!(script.source, ScriptSource::External) {
         return None;
     }
-    local_or_unsupported_external_script_source_load_outcome(
-        script,
-        request_origin,
-        document_character_set,
-    )
+    local_or_unsupported_external_script_source_load_outcome(script)
 }
 
 fn failed_external_script_source_load_outcome(message: String) -> PreparedScriptSourceLoadOutcome {
@@ -550,7 +465,6 @@ fn failed_external_script_source_load_outcome(message: String) -> PreparedScript
         source_result: Err(message.clone()),
         source_bytes: None,
         network_result: Some(Arc::new(Err(message))),
-        network_request_handle: None,
     }
 }
 
@@ -561,24 +475,18 @@ pub(crate) fn spawn_service_worker_aware_external_script_source_load(
     task_runner: RendererResourceTaskRunner,
     document_character_set: Option<String>,
     request_resource_type: Option<moli_fetch::RequestResourceType>,
-    browser_context_runtime: crate::runtime::RendererBrowserContextRuntime,
-    service_worker_client_id: crate::service_worker_runtime::ServiceWorkerClientId,
-    document_url: Url,
+    service_worker: crate::network::ResourceServiceWorkerContext,
     owner_wake: Option<crate::page_task_queue::RendererOwnerWakeSender>,
 ) -> SharedScriptSourceLoad {
-    let fetch_task_runner = task_runner.clone();
     SharedScriptSourceLoad::spawn_outcome_with_owner_wake(
         async move {
             load_service_worker_aware_external_script_source_outcome(
                 &script,
                 &request_origin,
                 &loader,
-                fetch_task_runner,
                 document_character_set.as_deref(),
                 request_resource_type,
-                browser_context_runtime,
-                service_worker_client_id,
-                document_url,
+                service_worker,
                 None,
             )
             .await
@@ -688,7 +596,6 @@ fn external_script_source_load_outcome_from_response_inner(
         source_result,
         source_bytes: Some(response_bytes),
         network_result: Some(Arc::new(Ok(response))),
-        network_request_handle: None,
     }
 }
 
@@ -846,7 +753,6 @@ mod tests {
                     source_result: Ok("window.ready = true;".to_owned()),
                     source_bytes: None,
                     network_result: None,
-                    network_request_handle: None,
                 }
             },
             RendererResourceTaskRunner::from_current_tokio()
@@ -973,45 +879,13 @@ mod tests {
     }
 
     #[test]
-    fn shared_script_source_load_completer_drop_finishes_with_error() {
-        let (load, completer) = SharedScriptSourceLoad::pending_with_owner_wake(None);
-
-        drop(completer);
-
-        let outcome = load
-            .try_outcome()
-            .expect("dropped completer should finish the pending source load");
-        let error = outcome
-            .source_result
-            .expect_err("dropped completer should fail source load");
-        assert_eq!(
-            error,
-            "parser script fetch interception closed before completion"
-        );
-        let network_result = outcome
-            .network_result
-            .expect("dropped completer should record failed network result");
-        assert_eq!(
-            network_result
-                .as_ref()
-                .as_ref()
-                .expect_err("network failure"),
-            &error
-        );
-    }
-
-    #[test]
     fn local_external_script_sources_are_terminal_without_an_async_fetch() {
         let data = prepared_external_script(
             "data:text/javascript,globalThis.localSource%3Dtrue",
             ScriptKind::Classic,
         );
-        let data_outcome = immediate_external_script_source_load_outcome(
-            &data,
-            &moli_url::WebOrigin::from_url(&data.initiator_url),
-            Some("utf-8"),
-        )
-        .expect("data URL source should be synchronously terminal");
+        let data_outcome = immediate_external_script_source_load_outcome(&data)
+            .expect("data URL source should be synchronously terminal");
         assert_eq!(
             data_outcome.source_result.expect("decoded data URL source"),
             "globalThis.localSource=true"
@@ -1019,29 +893,17 @@ mod tests {
 
         let unsupported = prepared_external_script("custom:script", ScriptKind::Classic);
         assert!(
-            immediate_external_script_source_load_outcome(
-                &unsupported,
-                &moli_url::WebOrigin::from_url(&unsupported.initiator_url),
-                None,
-            )
-            .expect("unsupported scheme should be synchronously terminal")
-            .source_result
-            .is_err()
+            immediate_external_script_source_load_outcome(&unsupported)
+                .expect("unsupported scheme should be synchronously terminal")
+                .source_result
+                .is_err()
         );
 
         let network = prepared_external_script("https://example.test/app.js", ScriptKind::Classic);
-        assert!(
-            immediate_external_script_source_load_outcome(
-                &network,
-                &moli_url::WebOrigin::from_url(&network.initiator_url),
-                None,
-            )
-            .is_none()
-        );
+        assert!(immediate_external_script_source_load_outcome(&network).is_none());
 
         let file = prepared_external_script("file:///reports/app.js", ScriptKind::Classic);
-        let file_origin = moli_url::WebOrigin::from_url(&file.initiator_url);
-        assert!(immediate_external_script_source_load_outcome(&file, &file_origin, None).is_none());
+        assert!(immediate_external_script_source_load_outcome(&file).is_none());
     }
 
     #[tokio::test]

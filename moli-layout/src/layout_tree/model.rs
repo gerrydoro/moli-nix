@@ -28,6 +28,22 @@ impl LayoutViewport {
         }
     }
 
+    /// Layout constraints for an embedded Document from its used content size.
+    pub fn for_embedded_content(size: LayoutSize, device_pixel_ratio: f32) -> Self {
+        let dimension = |value: f32| {
+            if value.is_finite() {
+                value.round().clamp(0.0, u32::MAX as f32) as u32
+            } else {
+                0
+            }
+        };
+        Self::new(
+            dimension(size.width),
+            dimension(size.height),
+            device_pixel_ratio,
+        )
+    }
+
     /// Gives the mobile root scrollport the frame dimensions in CSS pixels.
     pub const fn with_mobile_frame_size(mut self, width: u32, height: u32) -> Self {
         self.mobile_frame_size = Some((width, height));
@@ -300,6 +316,37 @@ impl LayoutTransform2D {
     }
 }
 
+/// A sampled mapping between the viewports of a child and its parent Document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FramePlacement {
+    child_to_parent: LayoutTransform2D,
+}
+
+impl FramePlacement {
+    /// The child CSS origin is the parent's local content-box origin.
+    /// Rounded viewport extents constrain layout and do not rescale CSS pixels.
+    pub fn from_content_origin(
+        origin: LayoutPoint,
+        local_to_parent: LayoutTransform2D,
+    ) -> Option<Self> {
+        let child_to_parent =
+            local_to_parent.concatenate(LayoutTransform2D::translation(origin.x, origin.y));
+        child_to_parent
+            .is_finite()
+            .then_some(Self { child_to_parent })
+    }
+
+    pub const fn child_to_parent(self) -> LayoutTransform2D {
+        self.child_to_parent
+    }
+
+    pub fn parent_to_child(self) -> Option<LayoutTransform2D> {
+        self.child_to_parent
+            .inverse()
+            .filter(|transform| transform.is_finite())
+    }
+}
+
 macro_rules! dense_output_id {
     ($name:ident) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -418,6 +465,7 @@ pub struct LayoutScrollExtent {
     pub is_scroll_container: bool,
     pub allows_user_scroll_x: bool,
     pub allows_user_scroll_y: bool,
+    pub(crate) allows_scroll_chaining: [bool; 2],
     pub clips_overflow: bool,
     pub(crate) scrollbar_controls: Option<NonZeroU32>,
 }
@@ -428,17 +476,16 @@ impl LayoutScrollExtent {
     }
 }
 
-/// The classic scrollbar geometry and colors for one box with controls.
+/// The overlay scrollbar geometry shared by paint and input.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutScrollbarControls {
     pub(crate) owner: LayoutOutputBoxId,
     pub(crate) paint_order: Option<u32>,
-    /// Classic scrollbar controls. Geometry is canonical and consumed by both
-    /// paint and input hit testing.
+    /// Clip for the overlay control's paint and hit testing.
+    pub(crate) clip_chain: Option<LayoutClipChainId>,
     pub horizontal_scrollbar: Option<crate::LayoutScrollbarGeometry>,
     pub vertical_scrollbar: Option<crate::LayoutScrollbarGeometry>,
-    pub scrollbar_corner: Option<LayoutRect>,
-    pub scrollbar_colors: Option<crate::LayoutScrollbarColors>,
+    pub scrollbar_colors: crate::LayoutScrollbarColors,
 }
 
 /// Geometry retained for one tree-local box.
