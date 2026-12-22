@@ -16,7 +16,7 @@
   pkgs,
 }:
 let
-  # The repo pins its toolchain in `rust-toolchain` (currently 1.96.1) so the
+  # The repo pins its toolchain in `rust-toolchain` (currently 1.100.0) so the
   # build always matches CI. fenix reads that file directly; only the channel
   # manifest hash has to be refreshed when the toolchain version changes:
   #

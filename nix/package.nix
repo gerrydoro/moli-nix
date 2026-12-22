@@ -59,24 +59,6 @@ let
       "$git_bin" commit -q --no-gpg-sign -m 'moli ${version}'
   '';
 
-  # The path-patched crates under vendor/ must keep their real sources in
-  # crane's dummy source (see below). They get their own filtered source so the
-  # cached dependency build is not invalidated by unrelated file edits.
-  isPatchedCrate =
-    path:
-    let
-      p = toString path;
-    in
-    lib.hasInfix "/vendor/v8-152.2.0" p || lib.hasInfix "/vendor/deno_v8-0.3.0" p;
-
-  patchedCrateSrc = lib.cleanSourceWith {
-    src = ../.;
-    name = "moli-patched-crates";
-    filter =
-      path: _type:
-      isPatchedCrate path || toString path == toString ./. || lib.hasSuffix "/vendor" (toString path);
-  };
-
   # Manifests only, used to resolve and vendor dependencies: `cargo vendor`
   # reads the workspace and (path-patched) crate manifests but none of their
   # sources, so editing a Rust file — or anything else that is not a manifest —
@@ -97,7 +79,59 @@ let
     name = "moli-cargo-src";
     filter = isCargoFile;
   };
-  vendorDir = craneLib.vendorCargoDeps { src = vendorSrc; };
+
+  rawVendorDir = craneLib.vendorCargoDeps { src = vendorSrc; };
+
+  # The vendored `v8` crate is missing `tools/moli/targets.txt`, even though
+  # its build script `include_str!`s it: the checkout cargo builds from is
+  # packaged with the crate's crates.io-size `exclude` list (which contains
+  # `*.txt`). The crate is only ever consumed as a git dependency upstream,
+  # where the full checkout has the file, so this only affects vendored
+  # builds. Restore the file in a wrapped copy of the vendor dir: every other
+  # entry stays a symlink; only the directory holding the v8 crate is
+  # materialised. Two wrinkles:
+  #   * the v8 entry is itself a symlink to the checkout, so the copy must
+  #     dereference (`-L`) and not preserve the read-only source modes
+  #     (`--no-preserve=mode`) — plain `cp -r` + `chmod -R` fails, because
+  #     chmod would follow unmaterialised symlinks into the read-only store;
+  #   * the vendor `config.toml` references the raw vendor dir by absolute
+  #     path, so it is rewritten to point at this wrapped copy — otherwise
+  #     cargo still reads the v8 crate (and everything else) from the raw dir.
+  # Keep `v8Rev` in sync with the `v8` entry in the workspace Cargo.lock; when
+  # it changes, refresh both this URL's hash and ./v8-artifacts.nix (the
+  # artifact release tag tracks the same version).
+  v8Rev = "ccb36a867f5e67965b760a6d8cd8eea90a18ab37";
+  v8TargetsTxt = pkgs.fetchurl {
+    url = "https://raw.githubusercontent.com/lexmount/moli_v8/${v8Rev}/tools/moli/targets.txt";
+    sha256 = "0ichw75brjjd8mdxm00v1bq22v5zk3vrbgaqggi9n8cs0xnmbhhh";
+  };
+
+  vendorDir = pkgs.runCommand "moli-vendor-dir" { } ''
+    mkdir -p $out
+    for top in ${rawVendorDir}/*; do
+      topBase=''${top##*/}
+      if [ "$topBase" = "config.toml" ]; then
+        continue
+      fi
+      v8Crate="$top/v8-158.1.0"
+      if [ -d "$v8Crate" ]; then
+        mkdir -p "$out/$topBase"
+        for sibling in "$top"/*; do
+          siblingBase=''${sibling##*/}
+          if [ "$sibling" = "$v8Crate" ]; then
+            cp -rL --no-preserve=mode "$sibling" "$out/$topBase/$siblingBase"
+            cp ${v8TargetsTxt} "$out/$topBase/$siblingBase/tools/moli/targets.txt"
+          else
+            ln -s "$sibling" "$out/$topBase/$siblingBase"
+          fi
+        done
+      else
+        ln -s "$top" "$out/$topBase"
+      fi
+    done
+    # Re-point the absolute raw-vendor-dir references at this wrapped copy.
+    sed "s|${rawVendorDir}|$out|g" ${rawVendorDir}/config.toml > $out/config.toml
+  '';
 
   # curl-sys's build script locates the bundled Brotli headers the way a normal
   # cargo build lays them out ("$CARGO_HOME/registry/src/<registry>/<crate>"),
@@ -170,24 +204,11 @@ let
   }
   // extraArgs;
 
-  cargoArtifacts = craneLib.buildDepsOnly (
-    commonArgs
-    // {
-      # crane's dummy source stubs every Cargo.toml it finds, and that includes
-      # the path-patched `vendor/v8-152.2.0` / `vendor/deno_v8-0.3.0` crates:
-      # their real `lib.rs` is replaced by an empty stub, which silently removes
-      # the whole V8 Rust API (`deno_v8` re-exports nothing, and `serde_v8`
-      # fails with hundreds of "cannot find `Local` in `v8`" errors). Restore
-      # the patched crates from the real source so the dependency build sees the
-      # same code as the package build.
-      extraDummyScript = ''
-        rm -rf "$out/vendor/v8-152.2.0" "$out/vendor/deno_v8-0.3.0"
-        cp -r ${patchedCrateSrc}/vendor/v8-152.2.0 "$out/vendor/v8-152.2.0"
-        cp -r ${patchedCrateSrc}/vendor/deno_v8-0.3.0 "$out/vendor/deno_v8-0.3.0"
-        chmod -R u+w "$out/vendor"
-      '';
-    }
-  );
+  # The `v8` crate is a git dependency (lexmount/moli_v8), so crane's
+  # `vendorCargoDeps` vendors its real source like any other dependency; the
+  # old in-tree `vendor/v8-*` path patches that needed restoring in crane's
+  # dummy source are gone.
+  cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 in
 {
   inherit

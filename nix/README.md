@@ -101,15 +101,17 @@ cargo nextest run
   nix run nixpkgs#nix-prefetch-url -- \
     "https://static.rust-lang.org/dist/channel-rust-$(cat rust-toolchain).toml"
   ```
-* **V8 artifacts.** The vendored `v8` crate links a prebuilt archive that its
-  build script would otherwise download. `nix/v8-artifacts.nix` fetches the
-  release assets with fixed-output derivations and injects them through
-  `RUSTY_V8_ARCHIVE` / `RUSTY_V8_SRC_BINDING_PATH`, so the sandboxed build
-  never needs the network. Refresh both hashes when `vendor/v8-*` changes:
+* **V8 artifacts.** The git-pinned `v8` crate (lexmount/moli_v8, see
+  `[patch.crates-io]` in the workspace `Cargo.toml`) links a prebuilt archive
+  that its build script would otherwise download. `nix/v8-artifacts.nix`
+  fetches the release assets with fixed-output derivations and injects them
+  through `RUSTY_V8_ARCHIVE` / `RUSTY_V8_SRC_BINDING_PATH`, so the sandboxed
+  build never needs the network. Refresh the tag and both hashes when the `v8`
+  dependency changes:
 
   ```sh
-  nix run nixpkgs#nix-prefetch-url -- \
-    "https://github.com/denoland/rusty_v8/releases/download/v152.2.0/<artifact>"
+  nix store prefetch-file \
+    "https://github.com/lexmount/moli_v8/releases/download/moli-158.1.0-r6/<artifact>"
   ```
 * **Build quirks worth knowing** (all handled in `nix/`):
   * the Rust source excludes this repository's Nix code (`nix/`, `.github/`,
@@ -118,9 +120,6 @@ cargo nextest run
     *and* the top-level cargo `target/` — but only that one: the workspace has
     its own `moli-protocol/src/conn/target` modules, so the filter must match
     the path, never the basename;
-  * crane's dummy source stubs *every* `Cargo.toml` it finds — including the
-    path-patched `vendor/v8-152.2.0` / `vendor/deno_v8-0.3.0` crates, whose
-    real sources are restored in `nix/package.nix`;
   * `curl-sys`'s build script looks for the bundled Brotli headers in a
     `$CARGO_HOME/registry/src` layout, so the vendored sources are exposed
     there;
